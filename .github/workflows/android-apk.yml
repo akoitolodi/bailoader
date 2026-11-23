@@ -1,0 +1,54 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'crates/android-bridge/**'
+      - 'crates/engine/**'
+      - 'crates/tools/**'
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install libclang for bindgen
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+
+      - name: Run Rust unit & E2E tests
+        run: cargo test -p mdm-android-bridge
+
+      - name: Install Android NDK 28
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Build Rust native libraries (arm64-v8a, x86_64)
+        run: ./android/build-rust.sh
+
+      - name: Run Android Kotlin unit tests & build release APKs
+        working-directory: android
+        run: |
+          ./gradlew :app:testDebugUnitTest --no-daemon
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdm-android-release-apks
+          path: android/app/build/outputs/apk/release/*.apk

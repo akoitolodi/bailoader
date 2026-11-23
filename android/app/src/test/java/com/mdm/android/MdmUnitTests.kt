@@ -1,0 +1,234 @@
+package com.mdm.android
+
+import com.mdm.android.browser.VideoSniffer
+import com.mdm.android.engine.DownloadKind
+import com.mdm.android.engine.EngineJson
+import com.mdm.android.engine.FormatUtils
+import com.mdm.android.engine.SniffedKind
+import com.mdm.android.engine.VideoResolver
+import com.yausername.youtubedl_android.mapper.VideoFormat
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MdmUnitTests {
+
+    @Test
+    fun snifferPreservesCaseInYoutubeWatchShortsLiveAndShortLinks() {
+        val watch = VideoSniffer.detectCanonicalVideoPage(
+            "https://m.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&index=2",
+            "Test Video",
+            "UA"
+        )
+        assertNotNull(watch)
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", watch!!.url)
+        assertEquals(SniffedKind.VIDEO_PAGE, watch.kind)
+
+        val shorts = VideoSniffer.detectCanonicalVideoPage(
+            "https://www.youtube.com/shorts/AbCdEf12345?feature=share",
+            "Short",
+            "UA"
+        )
+        assertNotNull(shorts)
+        assertEquals("https://www.youtube.com/shorts/AbCdEf12345", shorts!!.url)
+
+        val live = VideoSniffer.detectCanonicalVideoPage(
+            "https://www.youtube.com/live/XyZ98765432?si=abc",
+            "Live",
+            "UA"
+        )
+        assertNotNull(live)
+        assertEquals("https://www.youtube.com/watch?v=XyZ98765432", live!!.url)
+
+        val shortLink = VideoSniffer.detectCanonicalVideoPage(
+            "https://youtu.be/dQw4w9WgXcQ?t=42",
+            "ShortLink",
+            "UA"
+        )
+        assertNotNull(shortLink)
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", shortLink!!.url)
+    }
+
+    @Test
+    fun snifferDetectsSocialVideoPagesAndRejectsHomeFeeds() {
+        assertNull(VideoSniffer.detectCanonicalVideoPage("https://m.youtube.com/", "Home", "UA"))
+        assertNull(VideoSniffer.detectCanonicalVideoPage("https://www.tiktok.com/foryou", "For You", "UA"))
+
+        assertNotNull(
+            VideoSniffer.detectCanonicalVideoPage(
+                "https://www.tiktok.com/@creator/video/7400000000000000001",
+                "TikTok Clip",
+                "UA"
+            )
+        )
+        assertNotNull(
+            VideoSniffer.detectCanonicalVideoPage(
+                "https://www.instagram.com/reel/CxYz12345/",
+                "Reel",
+                "UA"
+            )
+        )
+        assertNotNull(
+            VideoSniffer.detectCanonicalVideoPage(
+                "https://x.com/user/status/1850000000000000000",
+                "X Video",
+                "UA"
+            )
+        )
+    }
+
+    @Test
+    fun snifferClassifiesHlsDashDirectAndFiltersTsChunksAndYoutubeSegments() {
+        val hls = VideoSniffer.classifyNetworkRequest(
+            "https://cdn.example.com/hls/master.m3u8?token=abc",
+            "https://example.com/watch",
+            "My Movie",
+            emptyMap(),
+            "Mozilla"
+        )
+        assertNotNull(hls)
+        assertEquals(SniffedKind.HLS, hls!!.kind)
+        assertEquals("https://example.com/watch", hls.headers["Referer"])
+
+        // Must ignore individual HLS .ts / .m4s segments so the list isn't flooded
+        assertNull(
+            VideoSniffer.classifyNetworkRequest(
+                "https://cdn.example.com/hls/seg_0001.ts",
+                "https://example.com/watch",
+                "My Movie",
+                emptyMap(),
+                "Mozilla"
+            )
+        )
+        assertNull(
+            VideoSniffer.classifyNetworkRequest(
+                "https://rr1---sn.googlevideo.com/videoplayback?expire=123&range=0-10000&mime=video/mp4",
+                "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+                "YT",
+                emptyMap(),
+                "Mozilla"
+            )
+        )
+
+        val mp4 = VideoSniffer.classifyNetworkRequest(
+            "https://files.example.com/clip.mp4?dl=1",
+            "https://example.com/",
+            "Clip",
+            emptyMap(),
+            "Mozilla"
+        )
+        assertNotNull(mp4)
+        assertEquals(SniffedKind.DIRECT_VIDEO, mp4!!.kind)
+
+        assertTrue(VideoSniffer.isAdRequest("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"))
+        assertFalse(VideoSniffer.isAdRequest("https://cdn.example.com/video/master.m3u8"))
+    }
+
+    @Test
+    fun videoResolverHandlesNullAcodecMuxedStreamsAndYoutubeSplitStreams() {
+        // Case 1: TikTok / X / generic site where acodec is null (muxed audio)
+        val muxed = VideoFormat().apply {
+            setField(this, "formatId", "h264_720p")
+            setField(this, "ext", "mp4")
+            setField(this, "height", 720)
+            setField(this, "fps", 30)
+            setField(this, "vcodec", "avc1.64001f")
+            setField(this, "acodec", null)
+            setField(this, "fileSize", 15_000_000L)
+            setField(this, "url", "https://v16.tiktokcdn.com/video.mp4")
+        }
+        val tiktokChoices = VideoResolver.buildQualityChoicesFromYtdlp(
+            pageUrl = "https://www.tiktok.com/@user/video/123",
+            formats = listOf(muxed),
+            durationSecs = 30.0,
+            headers = emptyMap()
+        )
+        val topTikTok = tiktokChoices.first()
+        assertEquals(720, topTikTok.height)
+        assertEquals("h264_720p", topTikTok.ytdlpFormatSelector)
+        assertEquals("Direct", topTikTok.badge)
+
+        // Case 2: YouTube split 1080p AV1 video-only + Opus audio-only + H.264 compatible fallback
+        val av1 = VideoFormat().apply {
+            setField(this, "formatId", "399")
+            setField(this, "ext", "mp4")
+            setField(this, "height", 1080)
+            setField(this, "fps", 60)
+            setField(this, "vcodec", "av01.0.08M.08")
+            setField(this, "acodec", "none")
+            setField(this, "tbr", 4200)
+            setField(this, "fileSize", 50_000_000L)
+        }
+        val h264 = VideoFormat().apply {
+            setField(this, "formatId", "137")
+            setField(this, "ext", "mp4")
+            setField(this, "height", 1080)
+            setField(this, "fps", 30)
+            setField(this, "vcodec", "avc1.640028")
+            setField(this, "acodec", "none")
+            setField(this, "tbr", 3500)
+            setField(this, "fileSize", 42_000_000L)
+        }
+        val opus = VideoFormat().apply {
+            setField(this, "formatId", "251")
+            setField(this, "ext", "webm")
+            setField(this, "vcodec", "none")
+            setField(this, "acodec", "opus")
+            setField(this, "abr", 160)
+            setField(this, "fileSize", 3_000_000L)
+        }
+        val ytChoices = VideoResolver.buildQualityChoicesFromYtdlp(
+            pageUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            formats = listOf(av1, h264, opus),
+            durationSecs = 120.0,
+            headers = emptyMap()
+        )
+        assertEquals(1080, ytChoices[0].height)
+        assertTrue(ytChoices[0].ytdlpFormatSelector!!.startsWith("399+251"))
+        assertEquals(53_000_000L, ytChoices[0].estimatedBytes)
+        assertTrue(ytChoices.any { it.label.contains("Most Compatible") && it.codec == "H.264" })
+        assertTrue(ytChoices.any { it.isAudioOnly && it.ext == "mp3" })
+    }
+
+    @Test
+    fun engineJsonAndFormatUtilsWorkAccurately() {
+        val snapJson = """
+            [{
+              "id": "task-1",
+              "state": "downloading",
+              "url": "https://example.com/file.bin",
+              "file": "/tmp/file.bin",
+              "audioFile": null,
+              "stateFile": "/tmp/file.bin.mdmstate",
+              "size": 1000,
+              "downloaded": 450,
+              "speedBytesPerSec": 512000,
+              "activeConnections": 8,
+              "resumable": true,
+              "segments": [{"start": 0, "cursor": 250, "end": 500}, {"start": 500, "cursor": 700, "end": 1000}],
+              "error": null
+            }]
+        """.trimIndent()
+        val parsed = EngineJson.parseSnapshots(snapJson)
+        assertEquals(1, parsed.size)
+        assertEquals(2, parsed[0].segments.size)
+        assertEquals(8, parsed[0].activeConnections)
+        assertEquals("/tmp/file.bin.mdmstate", parsed[0].stateFile)
+
+        assertEquals(
+            "https://youtu.be/dQw4w9WgXcQ",
+            VideoResolver.extractFirstUrl("Check out this video! https://youtu.be/dQw4w9WgXcQ.")
+        )
+        assertEquals("My Clip.mp4", FormatUtils.sanitizeFileName("My:Clip?", "mp4").replace("  ", " "))
+        assertEquals("1.0 MB", FormatUtils.bytes(1024L * 1024L))
+    }
+
+    private fun setField(target: Any, name: String, value: Any?) {
+        val f = target.javaClass.getDeclaredField(name)
+        f.isAccessible = true
+        f.set(target, value)
+    }
+}

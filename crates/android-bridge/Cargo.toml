@@ -1,0 +1,27 @@
+[package]
+name = "mdm-android-bridge"
+description = "JNI bridge exposing Mister Download Manager's Rust engine and HLS downloader to Android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "mdm_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21.1"
+mdm-engine.workspace = true
+mdm-tools.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+
+[lints.rust]
+unsafe_code = "allow"

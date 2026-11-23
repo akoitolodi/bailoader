@@ -1,0 +1,2 @@
+-keep class com.mdm.android.engine.NativeEngine { *; }
+-keep class com.yausername.** { *; }
