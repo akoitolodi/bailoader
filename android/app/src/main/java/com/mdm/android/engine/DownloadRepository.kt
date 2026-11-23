@@ -188,6 +188,7 @@ object DownloadRepository {
             task.stagingPath?.let { File(it).delete() }
             task.stagingAudioPath?.let { File(it).delete() }
             task.stateFilePath?.let { File(it).delete() }
+            File(MediaPublisher.stagingDir(appContext), "yt_${task.id.take(8)}").deleteRecursively()
         }
         _tasks.update { list -> list.filterNot { it.id == id } }
         saveHistory()
@@ -237,6 +238,10 @@ object DownloadRepository {
     private fun startYtdlpTask(task: DownloadTaskItem, extractMp3: Boolean) {
         scope.launch {
             try {
+                if (!com.mdm.android.MdmApplication.awaitYtdlpReady()) {
+                    markFailed(task.id, "Video extractor is still initializing. Please retry.")
+                    return@launch
+                }
                 val staging = MediaPublisher.stagingDir(appContext)
                 val taskDir = File(staging, "yt_${task.id.take(8)}").apply { mkdirs() }
                 val stem = task.fileName.substringBeforeLast('.', task.fileName)
@@ -256,7 +261,9 @@ object DownloadRepository {
                         addOption("--audio-quality", "0")
                     } else {
                         task.ytdlpFormatSelector?.let { addOption("-f", it) }
-                        addOption("--merge-output-format", "mp4")
+                        if (!task.isAudio) {
+                            addOption("--merge-output-format", "mp4")
+                        }
                     }
 
                     val speedKb = _settings.value.speedLimitKbPerSec
@@ -345,6 +352,7 @@ object DownloadRepository {
                 val snapshots = EngineJson.parseSnapshots(NativeEngine.getSnapshotsJson())
                 if (snapshots.isEmpty()) continue
 
+                var shouldPersist = false
                 for (snap in snapshots) {
                     val existing = _tasks.value.firstOrNull { it.id == snap.id } ?: continue
                     if (existing.status == DownloadStatus.DONE || existing.status == DownloadStatus.MERGING) {
@@ -369,6 +377,11 @@ object DownloadRepository {
                         val updatedName = snap.file?.let { File(it).name }
                             ?.takeIf { existing.kind == DownloadKind.DIRECT && it.isNotBlank() }
                             ?: existing.fileName
+                        if (mappedState != existing.status ||
+                            (snap.stateFile != null && snap.stateFile != existing.stateFilePath)
+                        ) {
+                            shouldPersist = true
+                        }
                         updateTask(snap.id) { cur ->
                             cur.copy(
                                 fileName = updatedName,
@@ -386,6 +399,9 @@ object DownloadRepository {
                             )
                         }
                     }
+                }
+                if (shouldPersist) {
+                    saveHistory()
                 }
             }
         }
@@ -414,6 +430,7 @@ object DownloadRepository {
                             activeConnections = 0
                         )
                     }
+                    com.mdm.android.MdmApplication.awaitYtdlpReady(timeoutMs = 15_000L)
                     val audioFile = snap.audioFile?.let { File(it) }?.takeIf { it.exists() }
                     val targetMp4Name = if (finalName.endsWith(".mp4", true)) finalName else "${finalName.substringBeforeLast('.')}.mp4"
                     val muxedOut = File(stagingFile.parentFile, "${task.id.take(8)}_$targetMp4Name")
@@ -543,6 +560,7 @@ object DownloadRepository {
                     put("audioUrl", t.audioUrl ?: JSONObject.NULL)
                     put("pageUrl", t.pageUrl ?: JSONObject.NULL)
                     put("ytdlpFormatSelector", t.ytdlpFormatSelector ?: JSONObject.NULL)
+                    put("headers", JSONObject(t.headers))
                     put("kind", t.kind.name)
                     put("status", t.status.name)
                     put("downloadedBytes", t.downloadedBytes)
@@ -581,6 +599,17 @@ object DownloadRepository {
                         DownloadStatus.PROBING, DownloadStatus.DOWNLOADING, DownloadStatus.MERGING -> DownloadStatus.PAUSED
                         else -> storedStatus
                     }
+                    val headersMap = buildMap<String, String> {
+                        val hObj = o.optJSONObject("headers")
+                        if (hObj != null) {
+                            val keys = hObj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                val v = hObj.optString(k)
+                                if (k.isNotBlank() && v.isNotBlank()) put(k, v)
+                            }
+                        }
+                    }
                     add(
                         DownloadTaskItem(
                             id = o.optString("id"),
@@ -590,6 +619,7 @@ object DownloadRepository {
                             audioUrl = o.optString("audioUrl").takeIf { !o.isNull("audioUrl") && it.isNotBlank() },
                             pageUrl = o.optString("pageUrl").takeIf { !o.isNull("pageUrl") && it.isNotBlank() },
                             ytdlpFormatSelector = o.optString("ytdlpFormatSelector").takeIf { !o.isNull("ytdlpFormatSelector") && it.isNotBlank() },
+                            headers = headersMap,
                             kind = runCatching { DownloadKind.valueOf(o.optString("kind")) }.getOrDefault(DownloadKind.DIRECT),
                             status = restoredStatus,
                             downloadedBytes = o.optLong("downloadedBytes"),

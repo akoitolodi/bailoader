@@ -132,6 +132,20 @@ fun SnifferBrowserScreen(
     var canGoForward by remember { mutableStateOf(false) }
     var desktopMode by remember { mutableStateOf(false) }
 
+    // Thread-safe mirror read by Chromium's IO thread (shouldInterceptRequest) & JavaBridge thread
+    val sharedState = remember {
+        object {
+            @Volatile var url: String = ""
+            @Volatile var title: String = ""
+            @Volatile var desktop: Boolean = false
+            @Volatile var adBlock: Boolean = true
+            @Volatile var autoPopup: Boolean = false
+        }
+    }
+    sharedState.desktop = desktopMode
+    sharedState.adBlock = settings.adBlockEnabled
+    sharedState.autoPopup = settings.autoPopupOnVideoPlay
+
     val detectedMedia = remember { mutableStateListOf<SniffedMedia>() }
     var showDetectedListSheet by remember { mutableStateOf(false) }
 
@@ -176,6 +190,7 @@ fun SnifferBrowserScreen(
         }
         showHome = false
         addressText = target
+        sharedState.url = target
         detectedMedia.clear()
         autoPoppedForUrl = null
         webViewRef?.loadUrl(target)
@@ -281,6 +296,7 @@ fun SnifferBrowserScreen(
 
                     IconButton(onClick = {
                         desktopMode = !desktopMode
+                        sharedState.desktop = desktopMode
                         webViewRef?.let { wv ->
                             wv.settings.userAgentString = if (desktopMode) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
                             wv.settings.useWideViewPort = desktopMode
@@ -356,7 +372,7 @@ fun SnifferBrowserScreen(
                         val jsBridge = object {
                             @JavascriptInterface
                             fun onMediaUrl(url: String, kindHint: String, pageUrl: String, title: String) {
-                                val ua = if (desktopMode) DESKTOP_UA else defaultUa
+                                val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
                                 val sniffed = VideoSniffer.classifyNetworkRequest(
                                     requestUrl = url,
                                     pageUrl = pageUrl,
@@ -369,12 +385,13 @@ fun SnifferBrowserScreen(
 
                             @JavascriptInterface
                             fun onVideoPlaying(pageUrl: String, title: String) {
-                                val ua = if (desktopMode) DESKTOP_UA else defaultUa
+                                val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
+                                val autoPopup = sharedState.autoPopup
                                 post {
                                     VideoSniffer.detectCanonicalVideoPage(pageUrl, title, ua)?.let { canonical ->
                                         addDetected(canonical)
                                     }
-                                    if (settings.autoPopupOnVideoPlay &&
+                                    if (autoPopup &&
                                         detectedMedia.isNotEmpty() &&
                                         autoPoppedForUrl != pageUrl &&
                                         pickerTarget == null
@@ -387,13 +404,20 @@ fun SnifferBrowserScreen(
 
                             @JavascriptInterface
                             fun onPageUrlChanged(newUrl: String, title: String) {
-                                val ua = if (desktopMode) DESKTOP_UA else defaultUa
+                                val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
                                 post {
+                                    val changed = !VideoSniffer.samePageIgnoringFragment(currentUrl, newUrl)
                                     currentUrl = newUrl
+                                    sharedState.url = newUrl
                                     addressText = newUrl
-                                    if (title.isNotBlank()) currentTitle = title
-                                    detectedMedia.clear()
-                                    autoPoppedForUrl = null
+                                    if (title.isNotBlank()) {
+                                        currentTitle = title
+                                        sharedState.title = title
+                                    }
+                                    if (changed) {
+                                        detectedMedia.clear()
+                                        autoPoppedForUrl = null
+                                    }
                                     VideoSniffer.detectCanonicalVideoPage(newUrl, title, ua)?.let {
                                         addDetected(it)
                                     }
@@ -409,7 +433,10 @@ fun SnifferBrowserScreen(
                             }
 
                             override fun onReceivedTitle(view: WebView?, title: String?) {
-                                if (!title.isNullOrBlank()) currentTitle = title
+                                if (!title.isNullOrBlank()) {
+                                    currentTitle = title
+                                    sharedState.title = title
+                                }
                             }
                         }
 
@@ -417,13 +444,17 @@ fun SnifferBrowserScreen(
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 super.onPageStarted(view, url, favicon)
                                 if (url != null) {
+                                    val changed = !VideoSniffer.samePageIgnoringFragment(currentUrl, url)
                                     currentUrl = url
+                                    sharedState.url = url
                                     addressText = url
                                     isLoadingPage = true
-                                    detectedMedia.clear()
-                                    autoPoppedForUrl = null
-                                    val ua = if (desktopMode) DESKTOP_UA else defaultUa
-                                    VideoSniffer.detectCanonicalVideoPage(url, currentTitle, ua)?.let {
+                                    if (changed) {
+                                        detectedMedia.clear()
+                                        autoPoppedForUrl = null
+                                    }
+                                    val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
+                                    VideoSniffer.detectCanonicalVideoPage(url, sharedState.title, ua)?.let {
                                         addDetected(it)
                                     }
                                 }
@@ -438,8 +469,10 @@ fun SnifferBrowserScreen(
                                 canGoForward = view?.canGoForward() == true
                                 view?.evaluateJavascript(VideoSniffer.SNIFFER_INJECTION_JS, null)
                                 if (url != null) {
-                                    val ua = if (desktopMode) DESKTOP_UA else defaultUa
-                                    VideoSniffer.detectCanonicalVideoPage(url, view?.title ?: currentTitle, ua)?.let {
+                                    val title = view?.title?.takeIf { it.isNotBlank() } ?: sharedState.title
+                                    sharedState.title = title
+                                    val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
+                                    VideoSniffer.detectCanonicalVideoPage(url, title, ua)?.let {
                                         addDetected(it)
                                     }
                                 }
@@ -450,18 +483,18 @@ fun SnifferBrowserScreen(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val reqUrl = request?.url?.toString() ?: return null
-                                if (settings.adBlockEnabled && VideoSniffer.isAdRequest(reqUrl)) {
+                                if (sharedState.adBlock && VideoSniffer.isAdRequest(reqUrl)) {
                                     return WebResourceResponse(
                                         "text/plain",
                                         "utf-8",
                                         ByteArrayInputStream(ByteArray(0))
                                     )
                                 }
-                                val ua = if (desktopMode) DESKTOP_UA else defaultUa
+                                val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
                                 val sniffed = VideoSniffer.classifyNetworkRequest(
                                     requestUrl = reqUrl,
-                                    pageUrl = currentUrl,
-                                    pageTitle = currentTitle,
+                                    pageUrl = sharedState.url,
+                                    pageTitle = sharedState.title,
                                     requestHeaders = request.requestHeaders ?: emptyMap(),
                                     userAgent = ua
                                 )

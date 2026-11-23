@@ -272,12 +272,17 @@ object VideoResolver {
         )
     }
 
-    fun resolveWithYtdlp(
+    suspend fun resolveWithYtdlp(
         url: String,
         headers: Map<String, String> = emptyMap(),
         hintTitle: String? = null
-    ): Result<ResolvedMedia> {
-        return try {
+    ): Result<ResolvedMedia> = withContext(Dispatchers.IO) {
+        if (!com.mdm.android.MdmApplication.awaitYtdlpReady()) {
+            return@withContext Result.failure(
+                IllegalStateException("Video extractor is still initializing. Please try again in a moment.")
+            )
+        }
+        try {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
@@ -292,7 +297,7 @@ object VideoResolver {
 
             val choices = buildQualityChoicesFromYtdlp(url, rawFormats, duration, headers)
             if (choices.isEmpty()) {
-                return Result.failure(IllegalStateException("No downloadable formats found on this page"))
+                return@withContext Result.failure(IllegalStateException("No downloadable formats found on this page"))
             }
 
             Result.success(
@@ -313,7 +318,7 @@ object VideoResolver {
         }
     }
 
-    private fun buildQualityChoicesFromYtdlp(
+    internal fun buildQualityChoicesFromYtdlp(
         pageUrl: String,
         formats: List<VideoFormat>,
         durationSecs: Double?,
@@ -332,8 +337,7 @@ object VideoResolver {
 
         // Best audio track for pairing with video-only 1080p/4K streams
         val audioOnly = formats.filter {
-            (it.vcodec == "none" || it.vcodec.isNullOrBlank()) &&
-                !it.acodec.isNullOrBlank() && it.acodec != "none"
+            it.vcodec == "none" && !it.acodec.isNullOrBlank() && it.acodec != "none"
         }.sortedByDescending { it.abr.takeIf { a -> a > 0 } ?: it.tbr }
 
         val bestAudio = audioOnly.firstOrNull()
@@ -362,7 +366,9 @@ object VideoResolver {
                     .thenByDescending { it.fileSize }
             ).firstOrNull() ?: continue
 
-            val hasAudio = !best.acodec.isNullOrBlank() && best.acodec != "none"
+            // Per yt-dlp & MDM desktop (resolve.rs): only explicit "none" means video-only;
+            // null/blank acodec on TikTok, X, Instagram, and HLS streams means muxed audio.
+            val hasAudio = best.acodec != "none"
             val (vBytes, vApprox) = estimateBytes(best)
             val totalBytes = when {
                 hasAudio -> vBytes
@@ -426,7 +432,7 @@ object VideoResolver {
                 val h264 = list.firstOrNull { friendlyCodec(it.vcodec) == "H.264" }
                 if (h264 != null) {
                     val (hb, ha) = estimateBytes(h264)
-                    val hHasAudio = !h264.acodec.isNullOrBlank() && h264.acodec != "none"
+                    val hHasAudio = h264.acodec != "none"
                     val hTotal = if (hHasAudio) hb else if (hb != null && bestAacBytes != null) hb + bestAacBytes else hb
                     val hSel = if (hHasAudio) {
                         h264.formatId ?: "best[height<=$height][vcodec^=avc1]"

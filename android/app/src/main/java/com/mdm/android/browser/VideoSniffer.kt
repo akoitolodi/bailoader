@@ -1,10 +1,10 @@
 package com.mdm.android.browser
 
-import android.net.Uri
 import android.webkit.CookieManager
 import com.mdm.android.engine.SniffedKind
 import com.mdm.android.engine.SniffedMedia
-import com.mdm.android.engine.VideoResolver
+import java.net.URI
+import java.net.URLDecoder
 
 /**
  * Classifies WebView network traffic & DOM events to auto-detect playing videos
@@ -22,11 +22,30 @@ object VideoSniffer {
     )
 
     private val IGNORED_SEGMENT_EXTS = listOf(
-        ".ts", ".m4s", ".cmfv", ".cmfa", ".vtt", ".srt", ".key", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".css", ".js", ".woff", ".woff2"
+        ".ts", ".m4s", ".cmfv", ".cmfa", ".vtt", ".srt", ".key",
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".css", ".js", ".woff", ".woff2"
     )
 
+    private fun parseUri(url: String): URI? = runCatching { URI(url) }.getOrNull()
+
+    private fun queryParam(uri: URI, key: String): String? {
+        val raw = uri.rawQuery ?: return null
+        for (pair in raw.split('&')) {
+            val idx = pair.indexOf('=')
+            val k = if (idx >= 0) pair.substring(0, idx) else pair
+            if (k == key && idx >= 0) {
+                return runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    fun samePageIgnoringFragment(a: String, b: String): Boolean {
+        return a.substringBefore('#') == b.substringBefore('#')
+    }
+
     fun isAdRequest(url: String): Boolean {
-        val host = runCatching { Uri.parse(url).host?.lowercase() }.getOrNull() ?: return false
+        val host = parseUri(url)?.host?.lowercase() ?: return false
         return AD_HOST_FRAGMENTS.any { host == it || host.endsWith(".$it") || host.contains(it) }
     }
 
@@ -45,7 +64,7 @@ object VideoSniffer {
             return null
         }
         val lower = requestUrl.lowercase()
-        val path = runCatching { Uri.parse(requestUrl).path?.lowercase().orEmpty() }.getOrDefault("")
+        val path = parseUri(requestUrl)?.path?.lowercase().orEmpty()
 
         // Ignore tiny streaming fragments, subtitles, images, scripts
         if (IGNORED_SEGMENT_EXTS.any { path.endsWith(it) }) return null
@@ -95,31 +114,34 @@ object VideoSniffer {
         userAgent: String
     ): SniffedMedia? {
         if (!pageUrl.startsWith("http://", true) && !pageUrl.startsWith("https://", true)) return null
-        val uri = runCatching { Uri.parse(pageUrl) }.getOrNull() ?: return null
+        val uri = parseUri(pageUrl) ?: return null
         val host = uri.host?.lowercase() ?: return null
-        val path = uri.path?.lowercase().orEmpty()
+        val path = uri.path.orEmpty()
+        val pathLower = path.lowercase()
 
         val canonicalUrl: String? = when {
             (host.endsWith("youtube.com") || host == "youtu.be") -> {
-                val vid = uri.getQueryParameter("v")
+                val vid = queryParam(uri, "v")
                 when {
                     !vid.isNullOrBlank() -> "https://www.youtube.com/watch?v=$vid"
-                    path.startsWith("/shorts/") && path.length > 9 ->
-                        "https://www.youtube.com/shorts/${path.removePrefix("/shorts/").substringBefore('/')}"
+                    pathLower.startsWith("/shorts/") && path.length > 9 ->
+                        "https://www.youtube.com/shorts/${path.substring(8).substringBefore('/')}"
+                    pathLower.startsWith("/live/") && path.length > 7 ->
+                        "https://www.youtube.com/watch?v=${path.substring(6).substringBefore('/')}"
                     host == "youtu.be" && path.length > 2 ->
-                        "https://www.youtube.com/watch?v=${path.trim('/')}"
+                        "https://www.youtube.com/watch?v=${path.trim('/').substringBefore('/')}"
                     else -> null
                 }
             }
-            host.endsWith("tiktok.com") && (path.contains("/video/") || path.contains("/t/")) -> pageUrl
-            host.endsWith("instagram.com") && (path.contains("/reel/") || path.contains("/p/") || path.contains("/tv/")) -> pageUrl
-            host.endsWith("vimeo.com") && Regex("/\\d+").containsMatchIn(path) -> pageUrl
-            host.endsWith("dailymotion.com") && path.contains("/video/") -> pageUrl
-            (host.endsWith("x.com") || host.endsWith("twitter.com")) && path.contains("/status/") -> pageUrl
-            host.endsWith("twitch.tv") && (path.contains("/videos/") || path.contains("/clip/")) -> pageUrl
-            host.endsWith("reddit.com") && path.contains("/comments/") -> pageUrl
-            host.endsWith("facebook.com") && (path.contains("/watch") || path.contains("/reel/") || path.contains("/videos/")) -> pageUrl
-            host.endsWith("soundcloud.com") && path.count { it == '/' } >= 2 -> pageUrl
+            host.endsWith("tiktok.com") && (pathLower.contains("/video/") || pathLower.contains("/t/")) -> pageUrl
+            host.endsWith("instagram.com") && (pathLower.contains("/reel/") || pathLower.contains("/p/") || pathLower.contains("/tv/")) -> pageUrl
+            host.endsWith("vimeo.com") && Regex("/\\d+").containsMatchIn(pathLower) -> pageUrl
+            host.endsWith("dailymotion.com") && pathLower.contains("/video/") -> pageUrl
+            (host.endsWith("x.com") || host.endsWith("twitter.com")) && pathLower.contains("/status/") -> pageUrl
+            host.endsWith("twitch.tv") && (pathLower.contains("/videos/") || pathLower.contains("/clip/")) -> pageUrl
+            host.endsWith("reddit.com") && pathLower.contains("/comments/") -> pageUrl
+            host.endsWith("facebook.com") && (pathLower.contains("/watch") || pathLower.contains("/reel/") || pathLower.contains("/videos/")) -> pageUrl
+            host.endsWith("soundcloud.com") && pathLower.trim('/').count { it == '/' } >= 1 -> pageUrl
             else -> null
         }
 

@@ -26,33 +26,37 @@ import kotlinx.coroutines.launch
  */
 class ShareReceiverActivity : ComponentActivity() {
 
+    private var activeSharedUrl by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val sharedUrl = extractSharedUrl(intent)
-        if (sharedUrl.isNullOrBlank()) {
+        val initialUrl = extractSharedUrl(intent)
+        if (initialUrl.isNullOrBlank()) {
             Toast.makeText(this, "No downloadable link found", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
+        activeSharedUrl = initialUrl
 
         setContent {
             MdmTheme {
+                val sharedUrl = activeSharedUrl ?: return@MdmTheme
                 val scope = rememberCoroutineScope()
                 val settings by DownloadRepository.settings.collectAsState()
                 var loading by remember { mutableStateOf(true) }
                 var resolved by remember { mutableStateOf<ResolvedMedia?>(null) }
                 var error by remember { mutableStateOf<String?>(null) }
 
-                fun runLookup(forceYtdlp: Boolean = false) {
+                fun runLookup(targetUrl: String, forceYtdlp: Boolean = false) {
                     loading = true
                     resolved = null
                     error = null
                     scope.launch {
                         val res = if (forceYtdlp) {
-                            VideoResolver.resolveWithYtdlp(sharedUrl)
+                            VideoResolver.resolveWithYtdlp(targetUrl)
                         } else {
-                            VideoResolver.resolveAnyUrl(this@ShareReceiverActivity, sharedUrl)
+                            VideoResolver.resolveAnyUrl(this@ShareReceiverActivity, targetUrl)
                         }
                         loading = false
                         res.onSuccess { resolved = it }
@@ -61,7 +65,7 @@ class ShareReceiverActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(sharedUrl) {
-                    runLookup()
+                    runLookup(sharedUrl)
                 }
 
                 QualityPickerSheet(
@@ -71,8 +75,8 @@ class ShareReceiverActivity : ComponentActivity() {
                     errorMessage = error,
                     defaultConnections = settings.defaultConnections,
                     onDismiss = { finish() },
-                    onRetry = { runLookup(forceYtdlp = false) },
-                    onDeepLookup = { runLookup(forceYtdlp = true) },
+                    onRetry = { runLookup(sharedUrl, forceYtdlp = false) },
+                    onDeepLookup = { runLookup(sharedUrl, forceYtdlp = true) },
                     onStartDownload = { choice, customFileName, conns ->
                         DownloadRepository.enqueueChoice(
                             title = resolved?.title ?: customFileName,
@@ -90,6 +94,15 @@ class ShareReceiverActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val nextUrl = extractSharedUrl(intent)
+        if (!nextUrl.isNullOrBlank()) {
+            activeSharedUrl = nextUrl
         }
     }
 

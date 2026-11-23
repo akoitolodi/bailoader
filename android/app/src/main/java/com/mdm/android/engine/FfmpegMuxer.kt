@@ -14,16 +14,22 @@ object FfmpegMuxer {
     private fun findFfmpegBinary(context: Context): Pair<File, String>? {
         val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
         val ffmpegBin = File(nativeLibDir, "libffmpeg.so")
-        val pkgLibDir = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
-        val pkgBinDir = File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/bin")
+        val packagesDir = File(context.noBackupFilesDir, "youtubedl-android/packages")
+        val ffmpegLibDir = File(packagesDir, "ffmpeg/usr/lib")
+        val pythonLibDir = File(packagesDir, "python/usr/lib")
+        val ffmpegBinFallback = File(packagesDir, "ffmpeg/usr/bin/ffmpeg")
 
         val executable = when {
             ffmpegBin.exists() && ffmpegBin.canExecute() -> ffmpegBin
-            File(pkgBinDir, "ffmpeg").exists() -> File(pkgBinDir, "ffmpeg")
+            ffmpegBinFallback.exists() && ffmpegBinFallback.canExecute() -> ffmpegBinFallback
             else -> return null
         }
 
-        val ldPaths = listOf(pkgLibDir.absolutePath, nativeLibDir.absolutePath)
+        val ldPaths = listOf(
+            ffmpegLibDir.absolutePath,
+            pythonLibDir.absolutePath,
+            nativeLibDir.absolutePath
+        )
             .filter { File(it).exists() }
             .joinToString(":")
         return executable to ldPaths
