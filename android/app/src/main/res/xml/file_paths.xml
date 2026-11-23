@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="staging" path="staging/" />
+    <external-files-path name="downloads_internal" path="downloads/" />
+    <external-path name="public_downloads" path="Download/MDM/" />
+    <cache-path name="cache" path="." />
+</paths>

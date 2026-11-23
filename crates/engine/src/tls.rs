@@ -30,15 +30,22 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
 /// missing. Asked again until it's found, so installing the certificates while MDM runs is seen
 /// by the next download.
 pub fn system_has_roots() -> bool {
-    static FOUND: AtomicBool = AtomicBool::new(false);
-    if FOUND.load(Ordering::Relaxed) {
+    #[cfg(target_os = "android")]
+    {
         return true;
     }
-    let found = rustls_platform_verifier::Verifier::new(provider()).is_ok();
-    if found {
-        FOUND.store(true, Ordering::Relaxed);
+    #[cfg(not(target_os = "android"))]
+    {
+        static FOUND: AtomicBool = AtomicBool::new(false);
+        if FOUND.load(Ordering::Relaxed) {
+            return true;
+        }
+        let found = rustls_platform_verifier::Verifier::new(provider()).is_ok();
+        if found {
+            FOUND.store(true, Ordering::Relaxed);
+        }
+        found
     }
-    found
 }
 
 /// Mozilla's trusted root certificates (CCADB's list for websites, as Firefox carries it:
@@ -94,7 +101,30 @@ fn mozilla_certificates() -> Vec<reqwest::Certificate> {
 /// HTTP included). MDM's own clients get it through `net::bind_client`; the torrent session's
 /// (trackers, UPnP) through librqbit's `SessionOptions::configure_http_client` (mdm-torrent).
 pub fn configure(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    configure_with(builder, system_has_roots(), mozilla_certificates())
+    #[cfg(target_os = "android")]
+    {
+        builder.tls_backend_preconfigured(android_webpki_config(&[]))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        configure_with(builder, system_has_roots(), mozilla_certificates())
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_webpki_config(extra: &[Vec<u8>]) -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in extra {
+        let _ = roots.add(CertificateDer::from(der.clone()));
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("the default protocol versions are supported")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg
 }
 
 /// `fallback`: the roots trusted besides the system's (Mozilla's; the tests give a test CA in

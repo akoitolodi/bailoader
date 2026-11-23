@@ -557,19 +557,28 @@ fn connector(extra: &[Vec<u8>]) -> Result<tokio_rustls::TlsConnector, Error> {
 /// that refuses every server, saying why (#264): the DNS setting that holds it may still use
 /// plain DNS, and FTP stays plain FTP.
 pub(crate) fn client_config(extra: &[Vec<u8>]) -> Result<rustls::ClientConfig, rustls::Error> {
-    use rustls_platform_verifier::Verifier;
-    if extra.is_empty() && !crate::tls::system_has_roots() {
-        return Ok(crate::tls::no_roots_config());
+    #[cfg(target_os = "android")]
+    {
+        Ok(crate::tls::android_webpki_config(extra))
     }
-    let provider = crate::tls::provider();
-    let extra = extra.iter().map(|c| CertificateDer::from(c.clone()));
-    let verifier =
-        Verifier::new_with_extra_roots(crate::tls::mozilla_roots().chain(extra), provider.clone())?;
-    Ok(rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth())
+    #[cfg(not(target_os = "android"))]
+    {
+        use rustls_platform_verifier::Verifier;
+        if extra.is_empty() && !crate::tls::system_has_roots() {
+            return Ok(crate::tls::no_roots_config());
+        }
+        let provider = crate::tls::provider();
+        let extra = extra.iter().map(|c| CertificateDer::from(c.clone()));
+        let verifier = Verifier::new_with_extra_roots(
+            crate::tls::mozilla_roots().chain(extra),
+            provider.clone(),
+        )?;
+        Ok(rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth())
+    }
 }
 
 /// The login an `Authorization: Basic` header carries.
