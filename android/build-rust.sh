@@ -37,9 +37,13 @@ fi
 
 # Locate libclang for bindgen (rquickjs on Android)
 if [[ -z "${LIBCLANG_PATH:-}" ]]; then
-  if [[ -d "/usr/lib/llvm-18/lib" ]]; then
-    export LIBCLANG_PATH="/usr/lib/llvm-18/lib"
-  elif [[ -d "$TOOLCHAIN/lib" ]]; then
+  for d in $(ls -1d /usr/lib/llvm-*/lib 2>/dev/null | sort -rV); do
+    if ls "$d"/libclang.so* >/dev/null 2>&1; then
+      export LIBCLANG_PATH="$d"
+      break
+    fi
+  done
+  if [[ -z "${LIBCLANG_PATH:-}" && -d "$TOOLCHAIN/lib" ]]; then
     export LIBCLANG_PATH="$TOOLCHAIN/lib"
   fi
 fi
