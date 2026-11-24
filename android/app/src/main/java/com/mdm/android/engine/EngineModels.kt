@@ -53,13 +53,16 @@ data class DownloadTaskItem(
     val mimeType: String = "application/octet-stream",
     val qualityLabel: String? = null,
     val error: String? = null,
+    val overrideProgress: Float? = null,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val progressFraction: Float
         get() {
-            val total = totalBytes ?: return 0f
-            if (total <= 0L) return 0f
-            return (downloadedBytes.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
+            val total = totalBytes
+            if (total != null && total > 0L) {
+                return (downloadedBytes.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
+            }
+            return (overrideProgress ?: 0f).coerceIn(0f, 1f)
         }
 
     val isVideo: Boolean

@@ -87,18 +87,23 @@ class DownloadForegroundService : Service() {
                     } else {
                         "${active.size} active downloads · ${primary.fileName}"
                     }
+                    val pct = (primary.progressFraction * 100f).toInt().coerceIn(0, 100)
                     val statusText = when (primary.status) {
                         DownloadStatus.MERGING -> "Merging video & audio with FFmpeg..."
                         DownloadStatus.PROBING -> "Connecting..."
                         else -> buildString {
-                            append(FormatUtils.bytes(primary.downloadedBytes))
-                            primary.totalBytes?.let { append(" / ${FormatUtils.bytes(it)}") }
+                            if (primary.totalBytes == null && primary.downloadedBytes == 0L && pct > 0) {
+                                append("$pct%")
+                            } else {
+                                append(FormatUtils.bytes(primary.downloadedBytes))
+                                primary.totalBytes?.let { append(" / ${FormatUtils.bytes(it)}") }
+                            }
                             if (totalSpeed > 0) append(" · ${FormatUtils.speed(totalSpeed)}")
                             if (primary.activeConnections > 0) append(" · ${primary.activeConnections} conn")
                         }
                     }
-                    val pct = (primary.progressFraction * 100f).toInt().coerceIn(0, 100)
-                    val indeterminate = primary.totalBytes == null || primary.status != DownloadStatus.DOWNLOADING
+                    val indeterminate = (primary.totalBytes == null && primary.overrideProgress == null) ||
+                        primary.status != DownloadStatus.DOWNLOADING
                     nm.notify(
                         NOTIFICATION_ID_PROGRESS,
                         buildProgressNotification(title, statusText, pct, indeterminate).build()

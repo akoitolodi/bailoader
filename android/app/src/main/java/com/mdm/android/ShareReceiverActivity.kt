@@ -87,13 +87,13 @@ class ShareReceiverActivity : ComponentActivity() {
                         error = null
                         scope.launch {
                             val res = if (forceYtdlp) {
-                                VideoResolver.resolveWithYtdlp(targetUrl)
+                                VideoResolver.resolveWithYtdlp(targetUrl, context = this@ShareReceiverActivity)
                             } else {
                                 VideoResolver.resolveAnyUrl(this@ShareReceiverActivity, targetUrl)
                             }
                             loading = false
                             res.onSuccess { resolved = it }
-                                .onFailure { error = it.message ?: "Could not inspect link" }
+                                .onFailure { error = VideoResolver.formatUserError(it.message) }
                         }
                     }
 
@@ -296,11 +296,14 @@ private fun QuickCaptureFallbackSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val ctx = androidx.compose.ui.platform.LocalContext.current
                 OutlinedButton(
                     onClick = {
                         val pasted = onPasteClipboard()
                         if (!pasted.isNullOrBlank()) {
                             onInspectUrl(pasted)
+                        } else {
+                            Toast.makeText(ctx, "No link found in clipboard", Toast.LENGTH_SHORT).show()
                         }
                     },
                     modifier = Modifier.weight(1f)

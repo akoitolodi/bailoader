@@ -3,12 +3,15 @@ package com.mdm.android.browser
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.http.SslError
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -87,6 +90,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -98,6 +102,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -137,7 +142,7 @@ private val QUICK_BOOKMARKS = listOf(
 private const val DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-private class BrowserTabState(
+internal class BrowserTabState(
     val id: String = UUID.randomUUID().toString(),
     val isIncognito: Boolean = false
 ) {
@@ -154,6 +159,7 @@ private class BrowserTabState(
     val blockedDomains = mutableStateListOf<String>()
     val detectedMedia = mutableStateListOf<SniffedMedia>()
     var autoPoppedForUrl: String? = null
+    var lastUpgradedHost: String? = null
     var webView: WebView? = null
 
     // Volatile mirrors read off main thread (Chromium IO & JavaBridge)
@@ -162,11 +168,63 @@ private class BrowserTabState(
     @Volatile var vDesktop: Boolean = false
 }
 
+internal interface BrowserUiCallbacks {
+    val isAddressFocused: Boolean
+    val isPickerOpen: Boolean
+    fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean = false)
+    fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?)
+    fun onHideFullscreen()
+}
+
+/**
+ * Activity-scoped browser session so switching between Browser, Downloads, and Settings tabs
+ * keeps all open Normal & Incognito tabs, live WebViews, scroll positions, and detected media
+ * intact instead of destroying and resetting them.
+ */
+object BrowserSession {
+    internal val tabs = mutableStateListOf(BrowserTabState(isIncognito = false))
+    internal var activeTabId by mutableStateOf(tabs.first().id)
+    internal val httpsFallbackHosts: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+
+    @Volatile internal var shieldConfig: ShieldConfig = ShieldConfig()
+    @Volatile internal var autoPopup: Boolean = false
+    @Volatile internal var callbacks: BrowserUiCallbacks? = null
+
+    internal fun activeTab(): BrowserTabState =
+        tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+
+    fun destroyAll() {
+        val hadIncognito = tabs.any { it.isIncognito }
+        tabs.forEach { t ->
+            t.webView?.apply {
+                (parent as? ViewGroup)?.removeView(this)
+                if (t.isIncognito) {
+                    clearCache(true)
+                    clearHistory()
+                    clearFormData()
+                }
+                destroy()
+            }
+            t.webView = null
+        }
+        if (hadIncognito) {
+            BrowserStore.clearCookiesAndSiteStorage()
+        }
+        callbacks = null
+        tabs.clear()
+        val fresh = BrowserTabState(isIncognito = false)
+        tabs.add(fresh)
+        activeTabId = fresh.id
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun SnifferBrowserScreen(
-    onOpenDownloadsTab: () -> Unit
+    onOpenDownloadsTab: () -> Unit,
+    pendingOpenUrl: String? = null,
+    onConsumedOpenUrl: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -178,20 +236,9 @@ fun SnifferBrowserScreen(
     val bookmarks by BrowserStore.bookmarks.collectAsState()
     val history by BrowserStore.history.collectAsState()
 
-    // Thread-safe mirror for shields & global browser settings
-    val globalBridge = remember {
-        object {
-            @Volatile var shield: ShieldConfig = ShieldConfig()
-            @Volatile var autoPopup: Boolean = false
-        }
-    }
-    globalBridge.shield = shieldConfig
-    globalBridge.autoPopup = settings.autoPopupOnVideoPlay
-
-    // Multi-tab state
-    val tabs = remember { mutableStateListOf(BrowserTabState(isIncognito = false)) }
-    var activeTabId by remember { mutableStateOf(tabs.first().id) }
-    val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+    // Multi-tab state hosted in BrowserSession (survives bottom-nav switches!)
+    val tabs = BrowserSession.tabs
+    val activeTab = BrowserSession.activeTab()
 
     // Browser sheets & overlays
     var showMenu by remember { mutableStateOf(false) }
@@ -202,6 +249,7 @@ fun SnifferBrowserScreen(
     var showFindBar by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var showDetectedListSheet by remember { mutableStateOf(false) }
+    var isAddressFocused by remember { mutableStateOf(false) }
 
     // Fullscreen HTML5 video overlay
     var fullscreenView by remember { mutableStateOf<View?>(null) }
@@ -232,7 +280,30 @@ fun SnifferBrowserScreen(
             val res = VideoResolver.resolveSniffed(context, media, forceYtdlp = forceYtdlp)
             pickerLoading = false
             res.onSuccess { pickerResolved = it }
-                .onFailure { pickerError = it.message ?: "Lookup failed" }
+                .onFailure { pickerError = VideoResolver.formatUserError(it.message) }
+        }
+    }
+
+    // Keep live UI callbacks & settings synced into BrowserSession so preserved WebViews always
+    // dispatch to the currently active Compose scope and state!
+    SideEffect {
+        BrowserSession.shieldConfig = shieldConfig
+        BrowserSession.autoPopup = settings.autoPopupOnVideoPlay
+        BrowserSession.callbacks = object : BrowserUiCallbacks {
+            override val isAddressFocused: Boolean get() = isAddressFocused
+            override val isPickerOpen: Boolean get() = pickerTarget != null
+            override fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean) {
+                openQualityPicker(media, forceYtdlp)
+            }
+            override fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?) {
+                fullscreenView = view
+                fullscreenCallback = callback
+            }
+            override fun onHideFullscreen() {
+                fullscreenCallback?.onCustomViewHidden()
+                fullscreenCallback = null
+                fullscreenView = null
+            }
         }
     }
 
@@ -254,6 +325,18 @@ fun SnifferBrowserScreen(
         }
     }
 
+    fun maybeUpgradeSafe(tab: BrowserTabState, rawUrl: String, cfg: ShieldConfig): String {
+        val host = BailoaderShields.extractHost(rawUrl)
+        if (host != null && host in BrowserSession.httpsFallbackHosts) {
+            return rawUrl
+        }
+        val upgraded = BailoaderShields.maybeUpgradeToHttps(rawUrl, cfg)
+        if (upgraded != rawUrl && host != null) {
+            tab.lastUpgradedHost = host
+        }
+        return upgraded
+    }
+
     fun buildWebViewForTab(tab: BrowserTabState): WebView {
         tab.webView?.let { return it }
         val defaultUa = WebSettings.getDefaultUserAgent(context)
@@ -265,6 +348,7 @@ fun SnifferBrowserScreen(
             getSettings().apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true // cleared via WebStorage.deleteAllData() when Incognito closes
+                @Suppress("DEPRECATION")
                 databaseEnabled = !tab.isIncognito
                 cacheMode = if (tab.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                 mediaPlaybackRequiresUserGesture = false
@@ -275,7 +359,7 @@ fun SnifferBrowserScreen(
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 userAgentString = if (tab.desktopMode) DESKTOP_UA else defaultUa
             }
-            applyCookiePolicy(this, tab.isIncognito, globalBridge.shield, null)
+            applyCookiePolicy(this, tab.isIncognito, BrowserSession.shieldConfig, null)
 
             val jsBridge = object {
                 @JavascriptInterface
@@ -294,19 +378,21 @@ fun SnifferBrowserScreen(
                 @JavascriptInterface
                 fun onVideoPlaying(pageUrl: String, title: String) {
                     val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
-                    val autoPopup = globalBridge.autoPopup
+                    val autoPopup = BrowserSession.autoPopup
                     post {
+                        val cb = BrowserSession.callbacks
                         VideoSniffer.detectCanonicalVideoPage(pageUrl, title, ua)?.let { canonical ->
                             addDetected(tab, canonical)
                         }
                         if (autoPopup &&
-                            tab.id == activeTabId &&
+                            cb != null &&
+                            tab.id == BrowserSession.activeTabId &&
                             tab.detectedMedia.isNotEmpty() &&
                             tab.autoPoppedForUrl != pageUrl &&
-                            pickerTarget == null
+                            !cb.isPickerOpen
                         ) {
                             tab.autoPoppedForUrl = pageUrl
-                            openQualityPicker(tab.detectedMedia.first())
+                            cb.openQualityPicker(tab.detectedMedia.first())
                         }
                     }
                 }
@@ -318,11 +404,15 @@ fun SnifferBrowserScreen(
                         val changed = !VideoSniffer.samePageIgnoringFragment(tab.url, newUrl)
                         tab.url = newUrl
                         tab.vUrl = newUrl
-                        tab.addressText = newUrl
+                        if (BrowserSession.callbacks?.isAddressFocused != true) {
+                            tab.addressText = newUrl
+                        }
                         if (title.isNotBlank()) {
                             tab.title = title
                             tab.vTitle = title
                         }
+                        tab.canGoBack = canGoBack()
+                        tab.canGoForward = canGoForward()
                         if (changed) {
                             tab.detectedMedia.clear()
                             tab.autoPoppedForUrl = null
@@ -351,14 +441,11 @@ fun SnifferBrowserScreen(
                 }
 
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                    fullscreenView = view
-                    fullscreenCallback = callback
+                    BrowserSession.callbacks?.onShowFullscreen(view, callback)
                 }
 
                 override fun onHideCustomView() {
-                    fullscreenCallback?.onCustomViewHidden()
-                    fullscreenCallback = null
-                    fullscreenView = null
+                    BrowserSession.callbacks?.onHideFullscreen()
                 }
             }
 
@@ -368,12 +455,20 @@ fun SnifferBrowserScreen(
                     request: WebResourceRequest?
                 ): Boolean {
                     val raw = request?.url?.toString() ?: return false
+                    if (raw.equals("about:blank", ignoreCase = true)) return false
                     if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) {
-                        return true // Ignore unknown external schemes safely inside browser
+                        return true // Keep app-hijack schemes (fb://, intent://, etc.) safely inside browser
                     }
-                    val cfg = globalBridge.shield
+                    val host = BailoaderShields.extractHost(raw)
+                    // If server redirected an HTTPS-upgraded URL back to HTTP, remember HTTP fallback to prevent loops
+                    if (raw.startsWith("http://", true) && host != null && host == tab.lastUpgradedHost) {
+                        BrowserSession.httpsFallbackHosts.add(host)
+                        tab.lastUpgradedHost = null
+                        return false
+                    }
+                    val cfg = BrowserSession.shieldConfig
                     val cleaned = BailoaderShields.cleanTrackingParams(
-                        BailoaderShields.maybeUpgradeToHttps(raw, cfg),
+                        maybeUpgradeSafe(tab, raw, cfg),
                         cfg
                     )
                     if (cleaned != raw && request.isForMainFrame) {
@@ -383,16 +478,50 @@ fun SnifferBrowserScreen(
                     return false
                 }
 
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame == true) {
+                        val failedUrl = request.url?.toString().orEmpty()
+                        val host = BailoaderShields.extractHost(failedUrl)
+                        if (failedUrl.startsWith("https://", true) && host != null && host == tab.lastUpgradedHost) {
+                            BrowserSession.httpsFallbackHosts.add(host)
+                            tab.lastUpgradedHost = null
+                            view?.loadUrl("http://" + failedUrl.substring("https://".length))
+                        }
+                    }
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView?,
+                    handler: SslErrorHandler?,
+                    error: SslError?
+                ) {
+                    handler?.cancel()
+                    val failedUrl = error?.url.orEmpty()
+                    val host = BailoaderShields.extractHost(failedUrl)
+                    if (failedUrl.startsWith("https://", true) && host != null && host == tab.lastUpgradedHost) {
+                        BrowserSession.httpsFallbackHosts.add(host)
+                        tab.lastUpgradedHost = null
+                        view?.loadUrl("http://" + failedUrl.substring("https://".length))
+                    }
+                }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     if (url != null) {
                         val changed = !VideoSniffer.samePageIgnoringFragment(tab.url, url)
                         tab.url = url
                         tab.vUrl = url
-                        tab.addressText = url
+                        if (BrowserSession.callbacks?.isAddressFocused != true) {
+                            tab.addressText = url
+                        }
                         tab.isLoading = true
                         if (view != null) {
-                            applyCookiePolicy(view, tab.isIncognito, globalBridge.shield, BailoaderShields.extractHost(url))
+                            applyCookiePolicy(view, tab.isIncognito, BrowserSession.shieldConfig, BailoaderShields.extractHost(url))
                         }
                         if (changed) {
                             tab.detectedMedia.clear()
@@ -417,7 +546,7 @@ fun SnifferBrowserScreen(
 
                     // Inject Brave-style Bailoader Shields (cosmetic ad/cookie-banner hider + GPC + anti-popup)
                     val shieldsJs = BailoaderShields.buildInjectionScript(
-                        globalBridge.shield,
+                        BrowserSession.shieldConfig,
                         BailoaderShields.extractHost(url)
                     )
                     if (shieldsJs.isNotEmpty()) {
@@ -443,7 +572,7 @@ fun SnifferBrowserScreen(
                     request: WebResourceRequest?
                 ): WebResourceResponse? {
                     val reqUrl = request?.url?.toString() ?: return null
-                    val cfg = globalBridge.shield
+                    val cfg = BrowserSession.shieldConfig
 
                     // Brave-style network Ad & Tracker Blocking (sub-resources: scripts, iframes, XHR, pixels, beacons)
                     if (!request.isForMainFrame) {
@@ -501,7 +630,7 @@ fun SnifferBrowserScreen(
                     kind = kind,
                     headers = headers
                 )
-                openQualityPicker(direct)
+                BrowserSession.callbacks?.openQualityPicker(direct)
             }
         }
         tab.webView = wv
@@ -517,7 +646,7 @@ fun SnifferBrowserScreen(
             else -> "https://duckduckgo.com/?q=${URLEncoder.encode(trimmed, "UTF-8")}"
         }
         val target = BailoaderShields.cleanTrackingParams(
-            BailoaderShields.maybeUpgradeToHttps(rawTarget, shieldConfig),
+            maybeUpgradeSafe(tab, rawTarget, shieldConfig),
             shieldConfig
         )
         tab.showHome = false
@@ -535,7 +664,7 @@ fun SnifferBrowserScreen(
     fun createNewTab(incognito: Boolean): BrowserTabState {
         val t = BrowserTabState(isIncognito = incognito)
         tabs.add(t)
-        activeTabId = t.id
+        BrowserSession.activeTabId = t.id
         return t
     }
 
@@ -543,6 +672,7 @@ fun SnifferBrowserScreen(
         val target = tabs.firstOrNull { it.id == id } ?: return
         val wasIncognito = target.isIncognito
         target.webView?.apply {
+            (parent as? ViewGroup)?.removeView(this)
             if (wasIncognito) {
                 clearCache(true)
                 clearHistory()
@@ -561,9 +691,9 @@ fun SnifferBrowserScreen(
         if (tabs.isEmpty()) {
             val fresh = BrowserTabState(isIncognito = false)
             tabs.add(fresh)
-            activeTabId = fresh.id
-        } else if (activeTabId == id) {
-            activeTabId = tabs.last().id
+            BrowserSession.activeTabId = fresh.id
+        } else if (BrowserSession.activeTabId == id) {
+            BrowserSession.activeTabId = tabs.last().id
         }
     }
 
@@ -571,6 +701,7 @@ fun SnifferBrowserScreen(
         val incTabs = tabs.filter { it.isIncognito }
         incTabs.forEach { t ->
             t.webView?.apply {
+                (parent as? ViewGroup)?.removeView(this)
                 clearCache(true)
                 clearHistory()
                 clearFormData()
@@ -583,10 +714,17 @@ fun SnifferBrowserScreen(
         if (tabs.isEmpty()) {
             tabs.add(BrowserTabState(isIncognito = false))
         }
-        if (tabs.none { it.id == activeTabId }) {
-            activeTabId = tabs.last().id
+        if (tabs.none { it.id == BrowserSession.activeTabId }) {
+            BrowserSession.activeTabId = tabs.last().id
         }
         Toast.makeText(context, "Closed all Incognito tabs & cleared data", Toast.LENGTH_SHORT).show()
+    }
+
+    LaunchedEffect(pendingOpenUrl) {
+        if (!pendingOpenUrl.isNullOrBlank()) {
+            navigateTab(activeTab, pendingOpenUrl)
+            onConsumedOpenUrl()
+        }
     }
 
     BackHandler(enabled = fullscreenView != null || !activeTab.showHome || showFindBar) {
@@ -617,11 +755,15 @@ fun SnifferBrowserScreen(
         }
     }
 
+    // Only detach WebViews from the outgoing FrameLayout on tab switch — NEVER destroy them here!
     DisposableEffect(Unit) {
         onDispose {
+            BrowserSession.callbacks = null
             tabs.forEach { t ->
-                t.webView?.destroy()
-                t.webView = null
+                val wv = t.webView
+                if (wv != null) {
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                }
             }
         }
     }
@@ -700,7 +842,14 @@ fun SnifferBrowserScreen(
                                         inner()
                                     }
                                 },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .onFocusChanged { state ->
+                                        isAddressFocused = state.isFocused
+                                        if (!state.isFocused && activeTab.addressText.isBlank() && !activeTab.showHome) {
+                                            activeTab.addressText = activeTab.url
+                                        }
+                                    }
                             )
                             if (activeTab.addressText.isNotEmpty()) {
                                 IconButton(
@@ -1225,7 +1374,7 @@ fun SnifferBrowserScreen(
             onDismiss = { showShieldsSheet = false },
             onShieldsChanged = {
                 val cfg = BrowserStore.shieldConfig.value
-                globalBridge.shield = cfg
+                BrowserSession.shieldConfig = cfg
                 activeTab.webView?.let { wv ->
                     applyCookiePolicy(wv, activeTab.isIncognito, cfg, currentHost)
                     if (!activeTab.showHome) wv.reload()
@@ -1239,7 +1388,7 @@ fun SnifferBrowserScreen(
         TabsBottomSheet(
             tabs = tabs.map { BrowserTabSummary(it.id, it.title, it.url, it.isIncognito) },
             activeTabId = activeTab.id,
-            onSelectTab = { activeTabId = it },
+            onSelectTab = { BrowserSession.activeTabId = it },
             onCloseTab = { closeTab(it) },
             onNewTab = { createNewTab(it) },
             onCloseAllIncognito = {

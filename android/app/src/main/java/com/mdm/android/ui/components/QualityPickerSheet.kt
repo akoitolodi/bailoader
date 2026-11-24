@@ -155,8 +155,16 @@ fun QualityPickerContent(
                     tint = MaterialTheme.colorScheme.primary
                 )
                 Spacer(Modifier.width(8.dp))
+                val sheetTitle = when {
+                    isLoading -> "Inspecting Link"
+                    resolved != null && resolved.choices.size == 1 &&
+                        resolved.choices.first().height == null &&
+                        !resolved.choices.first().isAudioOnly -> "Download File"
+                    resolved != null && resolved.choices.all { it.isAudioOnly } -> "Download Audio"
+                    else -> "Choose Quality"
+                }
                 Text(
-                    text = if (isLoading) "Inspecting Media" else "Choose Quality",
+                    text = sheetTitle,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )

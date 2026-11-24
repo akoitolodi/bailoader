@@ -237,6 +237,7 @@ object DownloadRepository {
 
     private fun startYtdlpTask(task: DownloadTaskItem, extractMp3: Boolean) {
         scope.launch {
+            var cookieFile: File? = null
             try {
                 if (!com.mdm.android.MdmApplication.awaitYtdlpReady()) {
                     markFailed(task.id, "Video extractor is still initializing. Please retry.")
@@ -246,9 +247,15 @@ object DownloadRepository {
                 val taskDir = File(staging, "yt_${task.id.take(8)}").apply { mkdirs() }
                 val stem = task.fileName.substringBeforeLast('.', task.fileName)
                 val outTemplate = File(taskDir, "$stem.%(ext)s").absolutePath
+                cookieFile = VideoResolver.writeTempCookieFile(
+                    appContext.cacheDir,
+                    task.url,
+                    task.headers["Cookie"]
+                )
 
                 val req = YoutubeDLRequest(task.url).apply {
                     addOption("--no-playlist")
+                    addOption("--no-warnings")
                     addOption("--continue")
                     addOption("--no-mtime")
                     addOption("--concurrent-fragments", task.maxConnections.coerceIn(1, 16).toString())
@@ -272,7 +279,7 @@ object DownloadRepository {
                     }
                     task.headers["Referer"]?.let { addOption("--referer", it) }
                     task.headers["User-Agent"]?.let { addOption("--user-agent", it) }
-                    task.headers["Cookie"]?.let { addOption("--add-header", "Cookie:$it") }
+                    cookieFile?.let { addOption("--cookies", it.absolutePath) }
                 }
 
                 updateTask(task.id) {
@@ -284,19 +291,22 @@ object DownloadRepository {
                         line.contains("[ExtractAudio]", true) ||
                         line.contains("[Fixup", true)
                     val parsedSpeed = parseYtdlpSpeed(line)
-                    val parsedTotal = parseYtdlpSize(line) ?: task.totalBytes
+                    val parsedTotal = parseYtdlpSize(line)
                     val pct = progress.coerceIn(0f, 100f) / 100f
-                    val dlBytes = parsedTotal?.let { (it * pct).toLong() } ?: (pct * 1000).toLong()
-                    val displayTotal = parsedTotal ?: 1000L
 
                     updateTask(task.id) { cur ->
                         if (cur.status == DownloadStatus.PAUSED) cur
-                        else cur.copy(
-                            status = if (isMerging) DownloadStatus.MERGING else DownloadStatus.DOWNLOADING,
-                            downloadedBytes = dlBytes,
-                            totalBytes = displayTotal,
-                            speedBytesPerSec = parsedSpeed ?: cur.speedBytesPerSec
-                        )
+                        else {
+                            val effectiveTotal = parsedTotal ?: cur.totalBytes
+                            val dlBytes = effectiveTotal?.let { (it * pct).toLong() } ?: cur.downloadedBytes
+                            cur.copy(
+                                status = if (isMerging) DownloadStatus.MERGING else DownloadStatus.DOWNLOADING,
+                                downloadedBytes = dlBytes,
+                                totalBytes = effectiveTotal,
+                                overrideProgress = pct,
+                                speedBytesPerSec = parsedSpeed ?: cur.speedBytesPerSec
+                            )
+                        }
                     }
                 }
 
@@ -311,14 +321,18 @@ object DownloadRepository {
                 }
 
                 val finalName = produced.name
+                val finalBytes = produced.length().takeIf { it > 0L }
                 val published = MediaPublisher.publishToDownloads(appContext, produced, finalName)
                 taskDir.deleteRecursively()
 
                 updateTask(task.id) { cur ->
+                    val size = finalBytes ?: cur.totalBytes ?: cur.downloadedBytes
                     cur.copy(
                         fileName = finalName,
                         status = DownloadStatus.DONE,
-                        downloadedBytes = cur.totalBytes ?: cur.downloadedBytes,
+                        downloadedBytes = size,
+                        totalBytes = size,
+                        overrideProgress = 1f,
                         speedBytesPerSec = 0,
                         activeConnections = 0,
                         publicUri = published.uri,
@@ -333,7 +347,9 @@ object DownloadRepository {
                 val cur = _tasks.value.firstOrNull { it.id == task.id }
                 if (cur?.status == DownloadStatus.PAUSED) return@launch
                 Log.e(TAG, "yt-dlp task ${task.id} failed", e)
-                markFailed(task.id, e.message ?: "Video download failed")
+                markFailed(task.id, VideoResolver.formatUserError(e.message))
+            } finally {
+                cookieFile?.delete()
             }
         }
     }

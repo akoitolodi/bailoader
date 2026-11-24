@@ -209,7 +209,17 @@ object BailoaderShields {
      */
     fun buildInjectionScript(config: ShieldConfig, pageHost: String?): String {
         if (!config.isUpForHost(pageHost)) return ""
-        val hideCosmetic = config.blockAdsAndTrackers || config.hideCookieBanners
+        val selectors = buildList {
+            if (config.blockAdsAndTrackers) {
+                add("ins.adsbygoogle, [id^=\"google_ads_\"], [id^=\"div-gpt-ad\"], [data-ad-slot], [data-google-query-id]")
+                add(".adsbygoogle, .ad-container, .ad-banner, .ad-wrapper, .sponsored-ad, .OUTBRAIN, .trc_rbox, .taboola-container, #taboola-below-article-thumbnails")
+            }
+            if (config.hideCookieBanners) {
+                add("#onetrust-banner-sdk, #onetrust-consent-sdk, .qc-cmp2-container, .fc-consent-root, #CybotCookiebotDialog, .cc-window, .cookie-consent-banner, #cookie-notice, #cookie-banner, [aria-label*=\"cookie\" i][role=\"dialog\"]")
+            }
+        }
+        val hideCosmetic = selectors.isNotEmpty()
+        val cssSelectorsEscaped = selectors.joinToString(",").replace("'", "\\'")
         val antiFp = config.blockFingerprintingAndPopups
         return """
             (function() {
@@ -218,11 +228,7 @@ object BailoaderShields {
 
               if ($hideCosmetic) {
                 try {
-                  var css = [
-                    'ins.adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [data-ad-slot], [data-google-query-id]',
-                    '.adsbygoogle, .ad-container, .ad-banner, .ad-wrapper, .sponsored-ad, .OUTBRAIN, .trc_rbox, .taboola-container, #taboola-below-article-thumbnails',
-                    '#onetrust-banner-sdk, #onetrust-consent-sdk, .qc-cmp2-container, .fc-consent-root, #CybotCookiebotDialog, .cc-window, .cookie-consent-banner, #cookie-notice, #cookie-banner, [aria-label*="cookie" i][role="dialog"]'
-                  ].join(',') + ' { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }';
+                  var css = '$cssSelectorsEscaped' + ' { display: none !important; visibility: hidden !important; opacity: 0 !important; pointer-events: none !important; }';
                   var style = document.createElement('style');
                   style.id = 'bailoader-shields-css';
                   style.textContent = css;

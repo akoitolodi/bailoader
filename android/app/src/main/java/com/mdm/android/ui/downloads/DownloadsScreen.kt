@@ -98,13 +98,13 @@ fun DownloadsScreen() {
         pickerError = null
         scope.launch {
             val res = if (forceYtdlp) {
-                VideoResolver.resolveWithYtdlp(raw)
+                VideoResolver.resolveWithYtdlp(raw, context = context)
             } else {
                 VideoResolver.resolveAnyUrl(context, raw)
             }
             pickerLoading = false
             res.onSuccess { pickerResolved = it }
-                .onFailure { pickerError = it.message ?: "Could not inspect URL" }
+                .onFailure { pickerError = VideoResolver.formatUserError(it.message) }
         }
     }
 
@@ -254,7 +254,11 @@ fun DownloadsScreen() {
                                         setDataAndType(Uri.parse(uriStr), item.mimeType)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
-                                    context.startActivity(Intent.createChooser(openIntent, "Open with"))
+                                    if (item.mimeType == "application/vnd.android.package-archive") {
+                                        context.startActivity(openIntent)
+                                    } else {
+                                        context.startActivity(Intent.createChooser(openIntent, "Open with"))
+                                    }
                                 }.onFailure {
                                     Toast.makeText(context, "No app found to open this file", Toast.LENGTH_SHORT).show()
                                 }
@@ -432,8 +436,12 @@ private fun DownloadCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val stats = buildString {
-                    append(FormatUtils.bytes(item.downloadedBytes))
-                    item.totalBytes?.let { append(" / ${FormatUtils.bytes(it)}") }
+                    if (item.totalBytes == null && item.downloadedBytes == 0L && item.progressFraction > 0f) {
+                        append("${(item.progressFraction * 100f).toInt()}%")
+                    } else {
+                        append(FormatUtils.bytes(item.downloadedBytes))
+                        item.totalBytes?.let { append(" / ${FormatUtils.bytes(it)}") }
+                    }
                     if (item.status == DownloadStatus.DOWNLOADING && item.speedBytesPerSec > 0) {
                         append(" · ${FormatUtils.speed(item.speedBytesPerSec)}")
                     }

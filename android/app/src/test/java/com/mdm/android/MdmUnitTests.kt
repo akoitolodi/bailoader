@@ -339,6 +339,65 @@ class MdmUnitTests {
         assertTrue(com.mdm.android.overlay.MdmUrlWatcherService.isDownloadablePageOrMedia("https://docs.example.com/manual.pdf"))
     }
 
+    @Test
+    fun bugHuntRegressionsFixed() {
+        // 1. Bare Facebook Watch home feed MUST NOT be falsely detected as a single downloadable video
+        assertNull(VideoSniffer.detectCanonicalVideoPage("https://m.facebook.com/watch", "Facebook Watch", "UA"))
+        assertNull(VideoSniffer.detectCanonicalVideoPage("https://m.facebook.com/watch/", "Facebook Watch", "UA"))
+        assertNull(VideoSniffer.detectCanonicalVideoPage("https://www.facebook.com/reel/", "Reels", "UA"))
+        assertNull(VideoSniffer.detectCanonicalVideoPage("https://www.facebook.com/videos/", "Videos", "UA"))
+        assertNull(VideoSniffer.detectCanonicalVideoPage("https://www.instagram.com/reel/", "Reels", "UA"))
+        assertNull(VideoSniffer.detectCanonicalVideoPage("https://x.com/user/status/", "Status", "UA"))
+
+        // Real individual Facebook videos MUST be detected
+        assertNotNull(VideoSniffer.detectCanonicalVideoPage("https://m.facebook.com/watch/?v=1234567890", "FB Video", "UA"))
+        assertNotNull(VideoSniffer.detectCanonicalVideoPage("https://m.facebook.com/reel/987654321", "FB Reel", "UA"))
+        assertNotNull(VideoSniffer.detectCanonicalVideoPage("https://www.facebook.com/story.php?story_fbid=111&id=222", "FB Story", "UA"))
+
+        // 2. Facebook/Instagram DASH byte-range fragments MUST be ignored
+        assertNull(
+            VideoSniffer.classifyNetworkRequest(
+                "https://video.fmnl4-1.fna.fbcdn.net/v/t42.1790-2/12345_n.mp4?bytestart=0&byteend=65535&oh=abc",
+                "https://m.facebook.com/watch/",
+                "Facebook",
+                emptyMap(),
+                "UA"
+            )
+        )
+
+        // 3. Netscape cookie file generator produces valid scoped lines with zero header deprecation
+        val netscape = VideoResolver.buildNetscapeCookieContent(
+            "https://m.facebook.com/watch/?v=123",
+            "c_user=999; xs=abc%3A123; datr=xyz"
+        )
+        assertNotNull(netscape)
+        assertTrue(netscape!!.startsWith("# Netscape HTTP Cookie File"))
+        assertTrue(netscape.contains(".facebook.com\tTRUE\t/\tTRUE\t2147483647\tc_user\t999"))
+        assertTrue(netscape.contains(".facebook.com\tTRUE\t/\tTRUE\t2147483647\txs\tabc%3A123"))
+
+        // 4. Clean error formatting strips Deprecated Feature noise & clarifies Unsupported URL
+        val rawScreenshotErr = """
+            Deprecated Feature: Passing cookies as a header is a potential security risk; they will be scoped to the domain of the downloaded urls. Please consider loading cookies from a file or browser instead.
+            ERROR: Unsupported URL: https://m.facebook.com/watch/
+        """.trimIndent()
+        val friendly = VideoResolver.formatUserError(rawScreenshotErr)
+        assertFalse(friendly.contains("Deprecated Feature"))
+        assertTrue(friendly.contains("individual video post", ignoreCase = true))
+
+        // 5. Direct file URLs (ZIP/APK/MP4) detected accurately even on known hosts
+        assertTrue(VideoResolver.isDirectFileUrl("https://files.example.com/app-release.apk?dl=1"))
+        assertTrue(VideoResolver.isDirectFileUrl("https://archive.org/download/test/bundle.zip"))
+        assertFalse(VideoResolver.isDirectFileUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+
+        // 6. Shields cosmetic CSS toggles operate independently
+        val adsOnlyJs = com.mdm.android.browser.BailoaderShields.buildInjectionScript(
+            com.mdm.android.browser.ShieldConfig(blockAdsAndTrackers = true, hideCookieBanners = false),
+            "example.com"
+        )
+        assertTrue(adsOnlyJs.contains("adsbygoogle"))
+        assertFalse(adsOnlyJs.contains("onetrust-banner-sdk"))
+    }
+
     private fun setField(target: Any, name: String, value: Any?) {
         val f = target.javaClass.getDeclaredField(name)
         f.isAccessible = true

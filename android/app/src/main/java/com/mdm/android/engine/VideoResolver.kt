@@ -8,6 +8,7 @@ import com.yausername.youtubedl_android.mapper.VideoFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.net.URI
 
 /**
@@ -26,9 +27,24 @@ object VideoResolver {
         "bilibili.com", "soundcloud.com", "streamable.com", "rumble.com"
     )
 
+    private val DIRECT_FILE_EXTS = setOf(
+        "zip", "rar", "7z", "tar", "gz", "tgz", "xz", "bz2",
+        "apk", "apks", "xapk", "pdf", "epub", "iso", "img",
+        "exe", "msi", "dmg", "deb", "rpm", "bin",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "mp4", "mkv", "webm", "mov", "m4v", "avi",
+        "mp3", "m4a", "opus", "flac", "wav", "ogg"
+    )
+
     fun isKnownVideoPage(url: String): Boolean {
         val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
         return KNOWN_VIDEO_PAGE_HOSTS.any { host == it || host.endsWith(".$it") }
+    }
+
+    fun isDirectFileUrl(url: String): Boolean {
+        val path = runCatching { URI(url).path?.lowercase() }.getOrNull() ?: return false
+        val ext = path.substringAfterLast('/', "").substringAfterLast('.', "")
+        return ext.isNotEmpty() && ext in DIRECT_FILE_EXTS
     }
 
     fun isHlsUrl(url: String, mimeType: String = ""): Boolean {
@@ -57,14 +73,14 @@ object VideoResolver {
     ): Result<ResolvedMedia> = withContext(Dispatchers.IO) {
         if (forceYtdlp || sniffed.kind == SniffedKind.VIDEO_PAGE || sniffed.kind == SniffedKind.DASH) {
             val targetUrl = if (sniffed.kind == SniffedKind.VIDEO_PAGE) sniffed.pageUrl else sniffed.url
-            return@withContext resolveWithYtdlp(targetUrl, sniffed.headers, sniffed.pageTitle)
+            return@withContext resolveWithYtdlp(targetUrl, sniffed.headers, sniffed.pageTitle, context)
         }
 
         if (sniffed.kind == SniffedKind.HLS || isHlsUrl(sniffed.url, sniffed.mimeType)) {
             val rustHls = resolveHlsFast(sniffed.url, sniffed.headers, sniffed.pageTitle, sniffed.pageUrl)
             if (rustHls.isSuccess) return@withContext rustHls
             // Fall back to yt-dlp if HLS uses unusual features
-            return@withContext resolveWithYtdlp(sniffed.url, sniffed.headers, sniffed.pageTitle)
+            return@withContext resolveWithYtdlp(sniffed.url, sniffed.headers, sniffed.pageTitle, context)
         }
 
         // Direct video/audio/any file (ZIP, APK, PDF, ISO, etc.) captured from WebView
@@ -94,8 +110,8 @@ object VideoResolver {
             if (fast.isSuccess) return@withContext fast
         }
 
-        if (isKnownVideoPage(url) || isDashUrl(url)) {
-            return@withContext resolveWithYtdlp(url, headers, hintTitle)
+        if (!isDirectFileUrl(url) && (isKnownVideoPage(url) || isDashUrl(url))) {
+            return@withContext resolveWithYtdlp(url, headers, hintTitle, context)
         }
 
         // Probe first using Bailoader's Rust engine to distinguish direct files (ZIP, APK, PDF, MP4, etc.) vs web pages
@@ -132,7 +148,7 @@ object VideoResolver {
         }
 
         // Web page: ask embedded yt-dlp to extract video resolutions
-        val ytdlp = resolveWithYtdlp(url, headers, hintTitle)
+        val ytdlp = resolveWithYtdlp(url, headers, hintTitle, context)
         if (ytdlp.isSuccess) return@withContext ytdlp
 
         // Last fallback: ask Rust `page_videos` (og:video / JSON-LD)
@@ -289,20 +305,25 @@ object VideoResolver {
     suspend fun resolveWithYtdlp(
         url: String,
         headers: Map<String, String> = emptyMap(),
-        hintTitle: String? = null
+        hintTitle: String? = null,
+        context: Context? = null
     ): Result<ResolvedMedia> = withContext(Dispatchers.IO) {
         if (!com.mdm.android.MdmApplication.awaitYtdlpReady()) {
             return@withContext Result.failure(
                 IllegalStateException("Video extractor is still initializing. Please try again in a moment.")
             )
         }
+        var cookieFile: File? = null
         try {
+            val cacheDir = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+            cookieFile = writeTempCookieFile(cacheDir, url, headers["Cookie"])
+
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
                 headers["Referer"]?.let { addOption("--referer", it) }
                 headers["User-Agent"]?.let { addOption("--user-agent", it) }
-                headers["Cookie"]?.let { addOption("--add-header", "Cookie:$it") }
+                cookieFile?.let { addOption("--cookies", it.absolutePath) }
             }
             val info = YoutubeDL.getInstance().getInfo(request)
             val title = info.title?.takeIf { it.isNotBlank() } ?: hintTitle ?: "video"
@@ -328,7 +349,9 @@ object VideoResolver {
             )
         } catch (e: Exception) {
             Log.e(TAG, "yt-dlp resolution failed for $url", e)
-            Result.failure(e)
+            Result.failure(IllegalStateException(formatUserError(e.message)))
+        } finally {
+            cookieFile?.delete()
         }
     }
 
@@ -427,7 +450,7 @@ object VideoResolver {
             result += QualityChoice(
                 id = "yt-${best.formatId ?: height}",
                 label = labelParts.joinToString(" · "),
-                badge = if (canUseRustDirect) "MDM Multi-Conn" else if (hasAudio) "Direct" else "Video+Audio",
+                badge = if (canUseRustDirect) "Bailoader Multi-Conn" else if (hasAudio) "Direct" else "Video+Audio",
                 ext = "mp4",
                 height = height,
                 fps = fps,
@@ -530,6 +553,92 @@ object VideoResolver {
     fun extractFirstUrl(text: String): String? {
         val regex = Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
         return regex.find(text.trim())?.value?.trimEnd('.', ',', ')', ']', ';')
+    }
+
+    /**
+     * Converts a `Cookie` header string (`name=val; name2=val2`) into a Netscape HTTP Cookie File
+     * scoped to the target URL's registrable domain so yt-dlp receives `--cookies <file>` without
+     * emitting the "Deprecated Feature: Passing cookies as a header" warning.
+     */
+    fun buildNetscapeCookieContent(url: String, cookieHeader: String?): String? {
+        if (cookieHeader.isNullOrBlank()) return null
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase()?.trim('.') ?: return null
+        val isSecure = uri.scheme.equals("https", ignoreCase = true)
+        val domain = cookieDomainForHost(host)
+        val includeSubdomains = if (domain.startsWith(".")) "TRUE" else "FALSE"
+        val secureFlag = if (isSecure) "TRUE" else "FALSE"
+
+        val lines = mutableListOf("# Netscape HTTP Cookie File")
+        for (rawPair in cookieHeader.split(';')) {
+            val pair = rawPair.trim()
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val name = pair.substring(0, eq).trim().replace(Regex("[\\r\\n\\t]"), "")
+            val value = pair.substring(eq + 1).trim().replace(Regex("[\\r\\n\\t]"), "")
+            if (name.isEmpty()) continue
+            lines += "$domain\t$includeSubdomains\t/\t$secureFlag\t2147483647\t$name\t$value"
+        }
+        return if (lines.size > 1) lines.joinToString("\n") + "\n" else null
+    }
+
+    fun writeTempCookieFile(cacheDir: File, url: String, cookieHeader: String?): File? {
+        val content = buildNetscapeCookieContent(url, cookieHeader) ?: return null
+        return runCatching {
+            if (!cacheDir.exists()) cacheDir.mkdirs()
+            val f = File.createTempFile("bailoader_cookies_", ".txt", cacheDir)
+            f.writeText(content)
+            f
+        }.getOrNull()
+    }
+
+    private fun cookieDomainForHost(host: String): String {
+        if (host == "localhost" || host.all { it.isDigit() || it == '.' }) return host
+        val parts = host.split('.')
+        if (parts.size < 2) return host
+        val twoPartTlds = setOf("co", "com", "org", "net", "gov", "edu")
+        val keep = if (parts.size >= 3 && parts.last().length == 2 && parts[parts.size - 2] in twoPartTlds) 3 else 2
+        return "." + parts.takeLast(keep).joinToString(".")
+    }
+
+    /**
+     * Strips noisy `Deprecated Feature:` / `WARNING:` stderr lines from yt-dlp and turns common
+     * failure reasons into clear, actionable messages for the user.
+     */
+    fun formatUserError(rawMessage: String?): String {
+        if (rawMessage.isNullOrBlank()) return "Could not inspect this link."
+        val cleanedLines = rawMessage
+            .lineSequence()
+            .map { it.trim() }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    !line.startsWith("Deprecated Feature:", ignoreCase = true) &&
+                    !line.startsWith("WARNING:", ignoreCase = true) &&
+                    !line.startsWith("Please consider loading cookies", ignoreCase = true) &&
+                    !line.startsWith("or browser instead", ignoreCase = true)
+            }
+            .toList()
+
+        val errorLine = cleanedLines.lastOrNull { it.startsWith("ERROR:", ignoreCase = true) }
+            ?: cleanedLines.lastOrNull()
+            ?: rawMessage.trim()
+        val body = errorLine.removePrefix("ERROR:").removePrefix("error:").trim()
+        val lower = body.lowercase()
+
+        return when {
+            lower.contains("unsupported url") ->
+                "This page is a feed or unsupported link rather than a single video. Tap into an individual video post first, then tap Download."
+            lower.contains("sign in") || lower.contains("login required") || lower.contains("private video") || lower.contains("registered users") ->
+                "This video is private or requires login. Sign in inside Bailoader Browser, open the video, and try again."
+            lower.contains("video unavailable") || lower.contains("has been removed") || lower.contains("not available") ->
+                "This video is unavailable or has been removed."
+            lower.contains("http error 403") || lower.contains("http error 429") ->
+                "The site temporarily rate-limited or blocked extraction (403/429). Try updating yt-dlp in Settings or retrying shortly."
+            lower.contains("unable to extract") ->
+                "Could not extract video streams from this page. Try tapping 'Update yt-dlp' in Settings."
+            body.isNotEmpty() -> body.take(240)
+            else -> "Could not inspect this link."
+        }
     }
 
     private fun friendlyCodec(raw: String?): String? {

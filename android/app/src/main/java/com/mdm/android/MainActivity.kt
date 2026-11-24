@@ -27,10 +27,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import com.mdm.android.browser.BrowserSession
 import com.mdm.android.browser.SnifferBrowserScreen
 import com.mdm.android.engine.DownloadRepository
 import com.mdm.android.ui.downloads.DownloadsScreen
@@ -39,6 +40,9 @@ import com.mdm.android.ui.theme.MdmTheme
 
 class MainActivity : ComponentActivity() {
 
+    private var selectedTab by mutableIntStateOf(0)
+    private var pendingBrowserUrl by mutableStateOf<String?>(null)
+
     private val requestNotifPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -46,11 +50,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         maybeAskNotificationPermission()
+        applyIntentRouting(intent)
 
-        val startTab = if (intent?.getStringExtra("tab") == "downloads") 1 else 0
         setContent {
             MdmTheme {
-                MdmMainShell(initialTab = startTab)
+                MdmMainShell(
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it },
+                    pendingBrowserUrl = pendingBrowserUrl,
+                    onConsumedBrowserUrl = { pendingBrowserUrl = null }
+                )
             }
         }
     }
@@ -58,6 +67,25 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        applyIntentRouting(intent)
+    }
+
+    override fun onDestroy() {
+        BrowserSession.destroyAll()
+        super.onDestroy()
+    }
+
+    private fun applyIntentRouting(intent: Intent?) {
+        when (intent?.getStringExtra("tab")) {
+            "downloads" -> selectedTab = 1
+            "settings" -> selectedTab = 2
+            "browser" -> selectedTab = 0
+        }
+        val openUrl = intent?.getStringExtra("open_url")
+        if (!openUrl.isNullOrBlank()) {
+            selectedTab = 0
+            pendingBrowserUrl = openUrl
+        }
     }
 
     private fun maybeAskNotificationPermission() {
@@ -72,8 +100,12 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun MdmMainShell(initialTab: Int) {
-    var selectedTab by rememberSaveable { mutableIntStateOf(initialTab) }
+private fun MdmMainShell(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    pendingBrowserUrl: String?,
+    onConsumedBrowserUrl: () -> Unit
+) {
     val tasks by DownloadRepository.tasks.collectAsState()
     val activeCount = tasks.count { it.isActive }
 
@@ -82,13 +114,13 @@ private fun MdmMainShell(initialTab: Int) {
             NavigationBar {
                 NavigationBarItem(
                     selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
+                    onClick = { onSelectTab(0) },
                     icon = { Icon(Icons.Rounded.Public, contentDescription = "Browser") },
                     label = { Text("Browser") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
+                    onClick = { onSelectTab(1) },
                     icon = {
                         BadgedBox(
                             badge = {
@@ -104,7 +136,7 @@ private fun MdmMainShell(initialTab: Int) {
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
+                    onClick = { onSelectTab(2) },
                     icon = { Icon(Icons.Rounded.Settings, contentDescription = "Settings") },
                     label = { Text("Settings") }
                 )
@@ -117,7 +149,11 @@ private fun MdmMainShell(initialTab: Int) {
                 .padding(innerPadding)
         ) {
             when (selectedTab) {
-                0 -> SnifferBrowserScreen(onOpenDownloadsTab = { selectedTab = 1 })
+                0 -> SnifferBrowserScreen(
+                    onOpenDownloadsTab = { onSelectTab(1) },
+                    pendingOpenUrl = pendingBrowserUrl,
+                    onConsumedOpenUrl = onConsumedBrowserUrl
+                )
                 1 -> DownloadsScreen()
                 2 -> SettingsScreen()
             }

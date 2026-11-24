@@ -68,8 +68,9 @@ object VideoSniffer {
 
         // Ignore tiny streaming fragments, subtitles, images, scripts
         if (IGNORED_SEGMENT_EXTS.any { path.endsWith(it) }) return null
-        // Ignore YouTube/Googlevideo chunked range requests (those are resolved cleanly via page URL + yt-dlp!)
+        // Ignore YouTube/Googlevideo and Facebook/Instagram DASH byte-range chunk requests
         if (lower.contains("googlevideo.com/videoplayback")) return null
+        if (lower.contains("bytestart=") || lower.contains("byteend=")) return null
         if (lower.contains("range=") && (lower.contains("mime=video") || lower.contains("mime=audio"))) {
             return null
         }
@@ -105,9 +106,18 @@ object VideoSniffer {
         )
     }
 
+    private fun hasSegmentAfter(pathLower: String, marker: String): Boolean {
+        val idx = pathLower.indexOf(marker)
+        if (idx < 0) return false
+        val rest = pathLower.substring(idx + marker.length).trim('/')
+        return rest.isNotEmpty()
+    }
+
     /**
      * Checks if the current browser page itself is a canonical watch page (YouTube, TikTok,
-     * Instagram Reel, Vimeo, Twitch, X post, etc.) that yt-dlp can resolve into all resolutions.
+     * Instagram Reel, Facebook Watch video with `?v=`, Vimeo, Twitch, X post, etc.) that yt-dlp
+     * can resolve into all resolutions. Deliberately rejects home/discovery feeds such as
+     * `m.facebook.com/watch/` (without `?v=`) or `tiktok.com/foryou`.
      */
     fun detectCanonicalVideoPage(
         pageUrl: String,
@@ -135,18 +145,34 @@ object VideoSniffer {
                 }
             }
             (host.endsWith("tiktok.com") &&
-                (pathLower.contains("/video/") || pathLower.contains("/t/") || pathLower.startsWith("/v/") ||
-                    host.startsWith("vm.") || host.startsWith("vt."))) -> pageUrl
-            host.endsWith("instagram.com") && (pathLower.contains("/reel/") || pathLower.contains("/p/") || pathLower.contains("/tv/")) -> pageUrl
+                (hasSegmentAfter(pathLower, "/video/") || hasSegmentAfter(pathLower, "/t/") ||
+                    hasSegmentAfter(pathLower, "/v/") ||
+                    ((host.startsWith("vm.") || host.startsWith("vt.")) && path.trim('/').isNotEmpty()))) -> pageUrl
+            host.endsWith("instagram.com") &&
+                (hasSegmentAfter(pathLower, "/reel/") || hasSegmentAfter(pathLower, "/p/") ||
+                    hasSegmentAfter(pathLower, "/tv/")) -> pageUrl
             host.endsWith("vimeo.com") && Regex("/\\d+").containsMatchIn(pathLower) -> pageUrl
-            host.endsWith("dailymotion.com") && pathLower.contains("/video/") -> pageUrl
-            (host.endsWith("x.com") || host.endsWith("twitter.com")) && pathLower.contains("/status/") -> pageUrl
-            host.endsWith("twitch.tv") && (pathLower.contains("/videos/") || pathLower.contains("/clip/")) -> pageUrl
-            host.endsWith("reddit.com") && pathLower.contains("/comments/") -> pageUrl
-            host == "fb.watch" && path.length > 2 -> pageUrl
-            host.endsWith("facebook.com") &&
-                (pathLower.contains("/watch") || pathLower.contains("/reel/") || pathLower.contains("/videos/") ||
-                    pathLower.contains("/share/v/") || pathLower.contains("/share/r/")) -> pageUrl
+            host.endsWith("dailymotion.com") && hasSegmentAfter(pathLower, "/video/") -> pageUrl
+            (host.endsWith("x.com") || host.endsWith("twitter.com")) &&
+                Regex("/status/\\d+").containsMatchIn(pathLower) -> pageUrl
+            host.endsWith("twitch.tv") &&
+                (hasSegmentAfter(pathLower, "/videos/") || hasSegmentAfter(pathLower, "/clip/")) -> pageUrl
+            host.endsWith("reddit.com") && hasSegmentAfter(pathLower, "/comments/") -> pageUrl
+            host == "fb.watch" && path.trim('/').isNotEmpty() -> pageUrl
+            host.endsWith("facebook.com") -> {
+                val watchV = queryParam(uri, "v")
+                val storyId = queryParam(uri, "story_fbid")
+                when {
+                    !watchV.isNullOrBlank() -> pageUrl
+                    hasSegmentAfter(pathLower, "/reel/") -> pageUrl
+                    hasSegmentAfter(pathLower, "/videos/") -> pageUrl
+                    hasSegmentAfter(pathLower, "/share/v/") -> pageUrl
+                    hasSegmentAfter(pathLower, "/share/r/") -> pageUrl
+                    pathLower.startsWith("/watch/") && Regex("/watch/\\d+").containsMatchIn(pathLower) -> pageUrl
+                    pathLower.contains("/story.php") && !storyId.isNullOrBlank() -> pageUrl
+                    else -> null // Reject bare m.facebook.com/watch/ home feed!
+                }
+            }
             host.endsWith("soundcloud.com") && pathLower.trim('/').count { it == '/' } >= 1 -> pageUrl
             else -> null
         }
@@ -186,20 +212,39 @@ object VideoSniffer {
 
     /**
      * Injected into every loaded page in the built-in browser (inspired by MDM's `extension/video.js`).
-     * Hooks `<video>`/`<audio>` playback, `fetch`, and `XMLHttpRequest` so streaming manifests and
-     * direct media sources are reported back to Kotlin the instant a video plays.
+     * Hooks `<video>`/`<audio>` playback, `fetch`, and `XMLHttpRequest` so streaming manifests,
+     * direct media sources, and individual post permalinks on feed pages (Facebook Watch, TikTok,
+     * Instagram, X) are reported back to Kotlin the instant a video plays.
      */
     const val SNIFFER_INJECTION_JS = """
         (function() {
           if (window.__mdmAndroidSniffer) return;
           window.__mdmAndroidSniffer = true;
 
-          function reportMedia(url, kind) {
+          function findNearestVideoPermalink(el) {
+            try {
+              var cur = el;
+              var selectors = 'a[href*="/watch/?v="], a[href*="/watch?v="], a[href*="/reel/"], a[href*="/videos/"], a[href*="/share/v/"], a[href*="/share/r/"], a[href*="/video/"], a[href*="/status/"], a[href*="/shorts/"], a[href*="story_fbid="]';
+              for (var depth = 0; cur && depth < 12; depth++) {
+                if (cur.querySelector) {
+                  var link = cur.querySelector(selectors);
+                  if (link && link.href && /^https?:\/\//i.test(link.href)) {
+                    return link.href;
+                  }
+                }
+                cur = cur.parentElement;
+              }
+            } catch (e) {}
+            return location.href;
+          }
+
+          function reportMedia(url, kind, el) {
             try {
               if (!url || typeof url !== 'string') return;
               if (url.startsWith('blob:') || url.startsWith('data:')) {
                 if (window.MdmSniffer && window.MdmSniffer.onVideoPlaying) {
-                  window.MdmSniffer.onVideoPlaying(location.href, document.title || '');
+                  var target = el ? findNearestVideoPermalink(el) : location.href;
+                  window.MdmSniffer.onVideoPlaying(target, document.title || '');
                 }
                 return;
               }
@@ -213,10 +258,10 @@ object VideoSniffer {
           function scanElement(el) {
             if (!el) return;
             var src = el.currentSrc || el.src;
-            if (src) reportMedia(src, el.tagName === 'AUDIO' ? 'audio' : 'video');
+            if (src) reportMedia(src, el.tagName === 'AUDIO' ? 'audio' : 'video', el);
             var sources = el.querySelectorAll ? el.querySelectorAll('source[src]') : [];
             for (var i = 0; i < sources.length; i++) {
-              reportMedia(sources[i].src, el.tagName === 'AUDIO' ? 'audio' : 'video');
+              reportMedia(sources[i].src, el.tagName === 'AUDIO' ? 'audio' : 'video', el);
             }
           }
 
@@ -227,7 +272,8 @@ object VideoSniffer {
               el.addEventListener(ev, function() {
                 scanElement(el);
                 if (window.MdmSniffer && window.MdmSniffer.onVideoPlaying) {
-                  window.MdmSniffer.onVideoPlaying(location.href, document.title || '');
+                  var target = findNearestVideoPermalink(el);
+                  window.MdmSniffer.onVideoPlaying(target, document.title || '');
                 }
               }, { passive: true });
             });
@@ -246,7 +292,7 @@ object VideoSniffer {
               try {
                 var u = typeof input === 'string' ? input : (input && input.url);
                 if (u && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(u)) {
-                  reportMedia(u, 'fetch');
+                  reportMedia(u, 'fetch', null);
                 }
               } catch (e) {}
               return origFetch.apply(this, arguments);
@@ -259,14 +305,14 @@ object VideoSniffer {
             XMLHttpRequest.prototype.open = function(method, url) {
               try {
                 if (typeof url === 'string' && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(url)) {
-                  reportMedia(url, 'xhr');
+                  reportMedia(url, 'xhr', null);
                 }
               } catch (e) {}
               return origOpen.apply(this, arguments);
             };
           }
 
-          // Track SPA URL changes (YouTube, TikTok, X, Instagram)
+          // Track SPA URL changes (YouTube, TikTok, Facebook, X, Instagram)
           var lastHref = location.href;
           setInterval(function() {
             if (location.href !== lastHref) {
