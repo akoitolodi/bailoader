@@ -1,5 +1,8 @@
 package com.mdm.android.ui.settings
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,8 +18,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
@@ -27,6 +32,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -45,6 +51,8 @@ import androidx.compose.ui.unit.dp
 import com.mdm.android.MdmApplication
 import com.mdm.android.engine.DownloadRepository
 import com.mdm.android.engine.NativeEngine
+import com.mdm.android.overlay.FloatingBubbleService
+import com.mdm.android.overlay.OverlayBridge
 import com.mdm.android.ui.theme.MdmEmerald
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.Dispatchers
@@ -58,8 +66,32 @@ fun SettingsScreen() {
     val scope = rememberCoroutineScope()
     val settings by DownloadRepository.settings.collectAsState()
     val ytdlpReady by MdmApplication.ytdlpReady.collectAsState()
+    val ytdlpAutoUpdating by MdmApplication.ytdlpUpdating.collectAsState()
     val ytdlpVersion by MdmApplication.ytdlpVersion.collectAsState()
+    val bubbleRunning by OverlayBridge.bubbleRunning.collectAsState()
+    val chromeWatcherRunning by OverlayBridge.accessibilityRunning.collectAsState()
+
     var updatingYtdlp by remember { mutableStateOf(false) }
+
+    fun triggerYtdlpUpdate(channel: YoutubeDL.UpdateChannel, label: String) {
+        updatingYtdlp = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val status = YoutubeDL.getInstance().updateYoutubeDL(context, channel)
+                    val ver = YoutubeDL.getInstance().version(context) ?: "Updated"
+                    status to ver
+                }
+            }
+            updatingYtdlp = false
+            result.onSuccess { (status, ver) ->
+                MdmApplication.refreshYtdlpVersion(ver)
+                Toast.makeText(context, "yt-dlp ($label): $status ($ver)", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Update failed: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -74,7 +106,105 @@ fun SettingsScreen() {
             fontWeight = FontWeight.Bold
         )
 
-        // Engine Status Card
+        // Floating Button Over Other Apps Card (TikTok, YouTube, Facebook, Chrome)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Layers, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Floating Download Button (Over Apps)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Show Floating MDM Bubble", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Floats over TikTok, YouTube, Facebook & Chrome. Copy a link (or auto-detect in Chrome) and tap the bubble to pick resolution.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = bubbleRunning,
+                        onCheckedChange = { enable ->
+                            if (enable) {
+                                if (!Settings.canDrawOverlays(context)) {
+                                    Toast.makeText(
+                                        context,
+                                        "Allow 'Display over other apps' for MDM Mobile, then toggle ON again",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    context.startActivity(intent)
+                                } else {
+                                    FloatingBubbleService.start(context)
+                                }
+                            } else {
+                                FloatingBubbleService.stop(context)
+                            }
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = if (chromeWatcherRunning) MdmEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (chromeWatcherRunning) "Chrome Auto-Detect: Active" else "Auto-Detect Videos in Chrome",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (chromeWatcherRunning) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                        Text(
+                            "Optional Accessibility helper (browsers only): turns the floating bubble green automatically on Chrome, Brave, Edge, Firefox & Samsung Internet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        Toast.makeText(
+                            context,
+                            "Enable 'MDM Browser URL Detector' under Installed Apps",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                ) {
+                    Text(if (chromeWatcherRunning) "Manage Chrome Auto-Detect" else "Enable Chrome Auto-Detect")
+                }
+            }
+        }
+
+        // Engine Status & Auto-Updater Card
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -108,40 +238,31 @@ fun SettingsScreen() {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "yt-dlp + FFmpeg: $ytdlpVersion",
+                        text = if (ytdlpAutoUpdating) "yt-dlp: Auto-updating to latest..." else "yt-dlp + FFmpeg: $ytdlpVersion",
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
                 Spacer(Modifier.height(4.dp))
-                Button(
-                    onClick = {
-                        updatingYtdlp = true
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    YoutubeDL.getInstance().updateYoutubeDL(context)
-                                    YoutubeDL.getInstance().version(context) ?: "Updated"
-                                }
-                            }
-                            updatingYtdlp = false
-                            result.onSuccess { ver ->
-                                MdmApplication.refreshYtdlpVersion(ver)
-                                Toast.makeText(context, "yt-dlp updated ($ver)", Toast.LENGTH_SHORT).show()
-                            }.onFailure { err ->
-                                Toast.makeText(context, "Update failed: ${err.message}", Toast.LENGTH_LONG).show()
-                            }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = { triggerYtdlpUpdate(YoutubeDL.UpdateChannel._STABLE, "Stable") },
+                        enabled = !updatingYtdlp && !ytdlpAutoUpdating && ytdlpReady
+                    ) {
+                        if (updatingYtdlp || ytdlpAutoUpdating) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Updating...")
+                        } else {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Update Stable")
                         }
-                    },
-                    enabled = !updatingYtdlp && ytdlpReady
-                ) {
-                    if (updatingYtdlp) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Updating yt-dlp...")
-                    } else {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Update yt-dlp Extractor")
+                    }
+                    OutlinedButton(
+                        onClick = { triggerYtdlpUpdate(YoutubeDL.UpdateChannel._NIGHTLY, "Nightly") },
+                        enabled = !updatingYtdlp && !ytdlpAutoUpdating && ytdlpReady
+                    ) {
+                        Text("Nightly")
                     }
                 }
             }
@@ -232,7 +353,7 @@ fun SettingsScreen() {
                     Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Video Sniffer Browser",
+                        text = "Built-in Video Sniffer Browser",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )

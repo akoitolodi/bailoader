@@ -78,6 +78,41 @@ class MdmUnitTests {
                 "UA"
             )
         )
+        assertNotNull(
+            VideoSniffer.detectCanonicalVideoPage(
+                "https://vt.tiktok.com/ZSj123456/",
+                "TikTok Short",
+                "UA"
+            )
+        )
+        assertNotNull(
+            VideoSniffer.detectCanonicalVideoPage(
+                "https://fb.watch/abc123XYZ/",
+                "FB Watch",
+                "UA"
+            )
+        )
+        assertNotNull(
+            VideoSniffer.detectCanonicalVideoPage(
+                "https://www.facebook.com/share/r/1A2B3C4D/",
+                "FB Reel Share",
+                "UA"
+            )
+        )
+        assertEquals(
+            "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+            com.mdm.android.overlay.MdmUrlWatcherService.normalizeUrl("m.youtube.com/watch?v=dQw4w9WgXcQ")
+        )
+        assertTrue(
+            com.mdm.android.overlay.MdmUrlWatcherService.isDownloadablePageOrMedia(
+                "https://m.youtube.com/watch?v=dQw4w9WgXcQ"
+            )
+        )
+        assertFalse(
+            com.mdm.android.overlay.MdmUrlWatcherService.isDownloadablePageOrMedia(
+                "https://www.google.com/search?q=cats"
+            )
+        )
     }
 
     @Test
