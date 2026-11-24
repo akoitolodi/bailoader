@@ -432,7 +432,7 @@ fun QualityPickerContent(
                     onStartDownload(picked, customName, currentConns)
                 }
             },
-            enabled = picked != null && !resolved.isDrm,
+            enabled = picked != null,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp),

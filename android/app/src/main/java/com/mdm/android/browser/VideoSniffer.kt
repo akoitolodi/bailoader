@@ -18,9 +18,18 @@ object VideoSniffer {
         option = RegexOption.IGNORE_CASE
     )
 
+    private val PREVIEW_MEDIA_URL_REGEX = Regex(
+        pattern = "(/mediabook/|/hover[_-]?preview|/thumb[_-]?preview|[_/-]preview\\.(mp4|webm)|/previews?/.*\\.(mp4|webm))",
+        option = RegexOption.IGNORE_CASE
+    )
+
     private val IGNORED_SEGMENT_EXTS = listOf(
         ".ts", ".m4s", ".cmfv", ".cmfa", ".vtt", ".srt", ".key",
         ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".css", ".js", ".woff", ".woff2"
+    )
+
+    private val SEARCH_OR_GATEWAY_HOSTS = listOf(
+        "google.com", "duckduckgo.com", "search.brave.com", "startpage.com", "bing.com", "yahoo.com"
     )
 
     private fun parseUri(url: String): URI? = runCatching { URI(url) }.getOrNull()
@@ -35,6 +44,19 @@ object VideoSniffer {
             }
         }
         return null
+    }
+
+    /**
+     * Strips Android WebView markers (`; wv` and `Version/4.0 `) so sites and CDNs treat
+     * Bailoader Browser & downloads identically to real Chrome / Brave on Android.
+     */
+    fun cleanUserAgent(rawUa: String): String {
+        if (rawUa.isBlank()) return rawUa
+        return rawUa
+            .replace("; wv)", ")")
+            .replace("; wv;", ";")
+            .replace(Regex("\\bVersion/\\d+\\.\\d+\\s+"), "")
+            .trim()
     }
 
     fun samePageIgnoringFragment(a: String, b: String): Boolean {
@@ -52,8 +74,40 @@ object VideoSniffer {
     }
 
     /**
+     * Returns true for short silent thumbnail hover-preview videos on tube/grid pages so they
+     * don't masquerade as the full video or return 404 preview tokens.
+     */
+    fun isPreviewMediaUrl(url: String): Boolean = PREVIEW_MEDIA_URL_REGEX.containsMatchIn(url)
+
+    /**
+     * Returns true when [pageUrl] is a search results page, bare domain root, or discovery feed
+     * rather than an individual video watch page.
+     */
+    fun isBareFeedOrSearchPage(pageUrl: String): Boolean {
+        if (!pageUrl.startsWith("http://", true) && !pageUrl.startsWith("https://", true)) return true
+        val uri = parseUri(pageUrl) ?: return true
+        val host = uri.host?.lowercase() ?: return true
+        if (SEARCH_OR_GATEWAY_HOSTS.any { host == it || host.endsWith(".$it") }) return true
+
+        val trimmedPath = uri.path.orEmpty().trim('/').lowercase()
+        val hasQuery = !uri.rawQuery.isNullOrBlank()
+        if (trimmedPath.isEmpty() && !hasQuery) return true
+
+        val bareFeedPaths = setOf(
+            "foryou", "explore", "discover", "trending", "popular", "home", "feed",
+            "search", "categories", "category", "channels", "tags", "tag",
+            "reels", "reel", "shorts", "videos", "watch"
+        )
+        if (trimmedPath in bareFeedPaths && !hasQuery) return true
+        if (trimmedPath.startsWith("search/") || queryParam(uri, "q") != null || queryParam(uri, "search_query") != null) {
+            return true
+        }
+        return false
+    }
+
+    /**
      * Evaluates a WebView sub-resource URL and returns a [SniffedMedia] if it represents
-     * a real downloadable video/audio manifest or media file (strictly excluding ads).
+     * a real downloadable video/audio manifest or media file (strictly excluding ads & hover previews).
      */
     fun classifyNetworkRequest(
         requestUrl: String,
@@ -65,8 +119,8 @@ object VideoSniffer {
         if (!requestUrl.startsWith("http://", true) && !requestUrl.startsWith("https://", true)) {
             return null
         }
-        // Strictly reject video ads, VAST/VPAID creatives, pre-rolls, and ad CDNs
-        if (isAdRequest(requestUrl)) return null
+        // Strictly reject video ads, VAST/VPAID creatives, pre-rolls, ad CDNs, and grid hover previews
+        if (isAdRequest(requestUrl) || isPreviewMediaUrl(requestUrl)) return null
 
         val lower = requestUrl.lowercase()
         val path = parseUri(requestUrl)?.path?.lowercase().orEmpty()
@@ -104,7 +158,7 @@ object VideoSniffer {
         return SniffedMedia(
             url = requestUrl,
             pageUrl = pageUrl,
-            pageTitle = pageTitle.ifBlank { "Detected Video" },
+            pageTitle = cleanDetectedTitle(pageTitle, "Detected Video"),
             mimeType = mime,
             kind = kind,
             headers = headers
@@ -118,11 +172,23 @@ object VideoSniffer {
         return rest.isNotEmpty()
     }
 
+    fun cleanDetectedTitle(raw: String?, fallback: String): String {
+        val t = raw?.trim().orEmpty()
+        if (t.isEmpty() ||
+            t.equals("Incognito Tab", ignoreCase = true) ||
+            t.equals("New Tab", ignoreCase = true) ||
+            t.equals("about:blank", ignoreCase = true)
+        ) {
+            return fallback
+        }
+        return t
+    }
+
     /**
      * Checks if the current browser page itself is a canonical watch page (YouTube, TikTok,
-     * Instagram Reel, Facebook Watch video with `?v=`, Vimeo, Twitch, X post, etc.) that yt-dlp
-     * can resolve into all resolutions. Deliberately rejects home/discovery feeds such as
-     * `m.facebook.com/watch/` (without `?v=`) or `tiktok.com/foryou`.
+     * Instagram, Facebook Watch, Vimeo, Twitch, X, Bilibili, Rumble, Streamable, Pornhub,
+     * XVideos, XNXX, SpankBang, xHamster, RedGIFs, etc.) that yt-dlp can resolve into all
+     * resolutions. Deliberately rejects home/discovery feeds.
      */
     fun detectCanonicalVideoPage(
         pageUrl: String,
@@ -136,7 +202,7 @@ object VideoSniffer {
         val pathLower = path.lowercase()
 
         val canonicalUrl: String? = when {
-            (host.endsWith("youtube.com") || host == "youtu.be") -> {
+            (host.endsWith("youtube.com") || host.endsWith("youtube-nocookie.com") || host == "youtu.be") -> {
                 val vid = queryParam(uri, "v")
                 when {
                     !vid.isNullOrBlank() -> "https://www.youtube.com/watch?v=$vid"
@@ -162,7 +228,8 @@ object VideoSniffer {
                 Regex("/status/\\d+").containsMatchIn(pathLower) -> pageUrl
             host.endsWith("twitch.tv") &&
                 (hasSegmentAfter(pathLower, "/videos/") || hasSegmentAfter(pathLower, "/clip/")) -> pageUrl
-            host.endsWith("reddit.com") && hasSegmentAfter(pathLower, "/comments/") -> pageUrl
+            (host.endsWith("reddit.com") && hasSegmentAfter(pathLower, "/comments/")) ||
+                (host == "v.redd.it" && path.trim('/').isNotEmpty()) -> pageUrl
             host == "fb.watch" && path.trim('/').isNotEmpty() -> pageUrl
             host.endsWith("facebook.com") -> {
                 val watchV = queryParam(uri, "v")
@@ -179,47 +246,158 @@ object VideoSniffer {
                 }
             }
             host.endsWith("soundcloud.com") && pathLower.trim('/').count { it == '/' } >= 1 -> pageUrl
+            host.endsWith("bilibili.com") && hasSegmentAfter(pathLower, "/video/") -> pageUrl
+            host.endsWith("rumble.com") && pathLower.startsWith("/v") && pathLower.endsWith(".html") -> pageUrl
+            host.endsWith("streamable.com") && pathLower.trim('/').let { it.isNotEmpty() && !it.contains('/') && it !in setOf("login", "signup", "pricing", "privacy", "terms") } -> pageUrl
+            host.endsWith("odysee.com") && pathLower.trim('/').contains('/') -> pageUrl
+            (host.endsWith("vk.com") || host.endsWith("vkvideo.ru")) && pathLower.contains("video-") -> pageUrl
+            host.endsWith("nicovideo.jp") && hasSegmentAfter(pathLower, "/watch/") -> pageUrl
+            host.endsWith("kick.com") && (hasSegmentAfter(pathLower, "/video/") || hasSegmentAfter(pathLower, "/videos/")) -> pageUrl
+            host.endsWith("coub.com") && hasSegmentAfter(pathLower, "/view/") -> pageUrl
+            host.endsWith("pornhub.com") &&
+                (!queryParam(uri, "viewkey").isNullOrBlank() || hasSegmentAfter(pathLower, "/shorties/") || hasSegmentAfter(pathLower, "/embed/")) -> pageUrl
+            host.endsWith("xvideos.com") &&
+                (Regex("^/video[._a-z0-9]+/").containsMatchIn(pathLower) || hasSegmentAfter(pathLower, "/embedframe/")) -> pageUrl
+            host.endsWith("xnxx.com") && Regex("^/video-[a-z0-9]+/").containsMatchIn(pathLower) -> pageUrl
+            host.endsWith("spankbang.com") &&
+                (pathLower.contains("/video/") || Regex("^/[a-z0-9]+/video/").containsMatchIn(pathLower)) -> pageUrl
+            (host.endsWith("xhamster.com") || host.contains(".xhamster.")) &&
+                (hasSegmentAfter(pathLower, "/videos/") || hasSegmentAfter(pathLower, "/moments/")) -> pageUrl
+            host.endsWith("eporner.com") &&
+                (pathLower.startsWith("/video-") || hasSegmentAfter(pathLower, "/hd-porn/")) -> pageUrl
+            host.endsWith("redgifs.com") && hasSegmentAfter(pathLower, "/watch/") -> pageUrl
+            host.endsWith("youporn.com") && hasSegmentAfter(pathLower, "/watch/") -> pageUrl
+            host.endsWith("tube8.com") && (hasSegmentAfter(pathLower, "/porn-video/") || pathLower.count { it == '/' } >= 3) -> pageUrl
+            host.endsWith("tnaflix.com") && pathLower.contains("/video") -> pageUrl
             else -> null
         }
 
         if (canonicalUrl == null) return null
         return SniffedMedia(
             url = canonicalUrl,
-            pageUrl = canonicalUrl,
-            pageTitle = pageTitle.ifBlank { "Video Page" },
+            pageUrl = pageUrl,
+            pageTitle = cleanDetectedTitle(pageTitle, "Video Page"),
             mimeType = "text/html",
             kind = SniffedKind.VIDEO_PAGE,
-            headers = buildHeaders(canonicalUrl, canonicalUrl, emptyMap(), userAgent)
+            headers = buildHeaders(canonicalUrl, pageUrl, emptyMap(), userAgent)
         )
     }
 
+    private fun originOf(url: String): String? {
+        val u = parseUri(url) ?: return null
+        val scheme = u.scheme?.lowercase() ?: return null
+        val host = u.host?.lowercase() ?: return null
+        val port = if (u.port > 0 && !((scheme == "http" && u.port == 80) || (scheme == "https" && u.port == 443))) {
+            ":${u.port}"
+        } else ""
+        return "$scheme://$host$port"
+    }
+
+    /**
+     * Normalizes HTTP headers case-insensitively, preserves sub-request `Referer` & `Origin`
+     * (critical for cross-domain iframe video players and CORS HLS/MP4 CDNs, MDM #769), cleans
+     * WebView's `; wv)` User-Agent, and attaches cookies from `CookieManager`.
+     */
     fun buildHeaders(
         targetUrl: String,
         pageUrl: String,
         extra: Map<String, String>,
         userAgent: String
-    ): Map<String, String> = buildMap {
-        putAll(extra)
-        if (!containsKey("User-Agent") && userAgent.isNotBlank()) {
-            put("User-Agent", userAgent)
+    ): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        var refererVal: String? = null
+        var originVal: String? = null
+        var uaVal: String? = null
+        var cookieVal: String? = null
+
+        for ((rawKey, rawVal) in extra) {
+            val k = rawKey.trim()
+            val v = rawVal.trim()
+            if (k.isEmpty() || v.isEmpty()) continue
+            when (k.lowercase()) {
+                "referer" -> refererVal = v
+                "origin" -> originVal = v
+                "user-agent" -> uaVal = cleanUserAgent(v)
+                "cookie" -> cookieVal = v
+                // Skip hop-by-hop / browser-internal pseudo headers or range headers
+                "range", "if-range", "host", "connection", "accept-encoding" -> Unit
+                else -> out[k] = v
+            }
         }
-        if (!containsKey("Referer") && pageUrl.startsWith("http", true)) {
-            put("Referer", pageUrl)
+
+        val finalUa = uaVal?.takeIf { it.isNotBlank() } ?: cleanUserAgent(userAgent)
+        if (finalUa.isNotBlank()) {
+            out["User-Agent"] = finalUa
         }
-        val cookie = runCatching {
-            CookieManager.getInstance().getCookie(targetUrl)
-                ?: CookieManager.getInstance().getCookie(pageUrl)
+
+        val finalReferer = refererVal?.takeIf { it.startsWith("http", true) }
+            ?: pageUrl.takeIf { it.startsWith("http", true) }
+        if (!finalReferer.isNullOrBlank()) {
+            out["Referer"] = finalReferer
+        }
+
+        val targetOrigin = originOf(targetUrl)
+        val refOrigin = finalReferer?.let(::originOf)
+        val finalOrigin = originVal?.takeIf { it.startsWith("http", true) }
+            ?: refOrigin?.takeIf { targetOrigin != null && it != targetOrigin }
+        if (!finalOrigin.isNullOrBlank()) {
+            out["Origin"] = finalOrigin
+        }
+
+        val liveCookie = cookieVal?.takeIf { it.isNotBlank() } ?: runCatching {
+            val cm = CookieManager.getInstance()
+            cm.getCookie(targetUrl)?.takeIf { it.isNotBlank() }
+                ?: pageUrl.takeIf { it.startsWith("http", true) }?.let { cm.getCookie(it) }?.takeIf { it.isNotBlank() }
         }.getOrNull()
-        if (!cookie.isNullOrBlank() && !containsKey("Cookie")) {
-            put("Cookie", cookie)
+        if (!liveCookie.isNullOrBlank()) {
+            out["Cookie"] = liveCookie
         }
+
+        return out
+    }
+
+    /**
+     * Merges newly observed network headers (e.g. from `shouldInterceptRequest`) into an earlier
+     * JS-detected [SniffedMedia] so real iframe `Referer`, `Origin`, and `Cookie` headers win.
+     */
+    fun mergeHeaders(existing: Map<String, String>, incoming: Map<String, String>): Map<String, String> {
+        if (incoming.isEmpty()) return existing
+        val merged = LinkedHashMap<String, String>(existing)
+        for ((k, v) in incoming) {
+            if (v.isBlank()) continue
+            val matchKey = merged.keys.firstOrNull { it.equals(k, ignoreCase = true) }
+            if (matchKey != null) {
+                // Incoming network-intercepted Referer/Origin/Cookie is more specific than page-level defaults
+                merged[matchKey] = v
+            } else {
+                merged[k] = v
+            }
+        }
+        return merged
+    }
+
+    /**
+     * Refreshes `Cookie` from WebView's live `CookieManager` right before resolution/download so
+     * session, CSRF, and age-verification cookies set after initial URL detection are always included.
+     */
+    fun refreshLiveHeaders(sniffed: SniffedMedia): Map<String, String> {
+        val updated = LinkedHashMap<String, String>(sniffed.headers)
+        runCatching {
+            val cm = CookieManager.getInstance()
+            val fresh = cm.getCookie(sniffed.url)?.takeIf { it.isNotBlank() }
+                ?: sniffed.pageUrl.takeIf { it.startsWith("http", true) }?.let { cm.getCookie(it) }?.takeIf { it.isNotBlank() }
+            if (!fresh.isNullOrBlank()) {
+                val existingKey = updated.keys.firstOrNull { it.equals("Cookie", ignoreCase = true) } ?: "Cookie"
+                updated[existingKey] = fresh
+            }
+        }
+        return updated
     }
 
     /**
      * Injected into every loaded page in the built-in browser (inspired by MDM's `extension/video.js`).
      * Hooks `<video>`/`<audio>` playback, `fetch`, and `XMLHttpRequest` so streaming manifests,
-     * direct media sources, and individual post permalinks on feed pages (Facebook Watch, TikTok,
-     * Instagram, X) are reported back to Kotlin the instant a video plays.
+     * direct media sources, and individual post permalinks are reported back to Kotlin the instant a video plays.
      */
     const val SNIFFER_INJECTION_JS = """
         (function() {
@@ -227,17 +405,25 @@ object VideoSniffer {
           window.__mdmAndroidSniffer = true;
 
           var AD_URL_RE = /(doubleclick|googlesyndication|googleadservices|2mdn\.net|imasdk|fwmrm|stickyadstv|innovid|springserve|spotx|teads\.tv|vidazoo|vdo\.ai|exoclick|tsyndicate|trafficjunky|popads|propellerads|adsterra|taboola|outbrain|mgid|\/ads?\/|\/preroll|\/midroll|\/postroll|\/vast|\/vpaid|\/gampad|\/pagead|[_-]ad\.(mp4|webm|m3u8)|adformat=|ctier=l)/i;
-          var AD_TOKEN_RE = /(^|[-_\s])(ad|ads|advert|advertisement|preroll|midroll|postroll|ima|vast|vpaid|outstream|sponsor|sponsored|taboola|outbrain|mgid|exoclick)([-_\s]|$)/i;
+          var PREVIEW_URL_RE = /(\/mediabook\/|\/hover[_-]?preview|\/thumb[_-]?preview|[_\/-]preview\.(mp4|webm)|\/previews?\/.*\.(mp4|webm))/i;
+          var AD_TOKEN_RE = /(^|[-_\s])(ad|ads|advert|advertisement|preroll|midroll|postroll|vast|vpaid|outstream|sponsor|sponsored|taboola|outbrain|mgid|exoclick)([-_\s]|$)/i;
+          var SAFE_PLAYER_RE = /\b(no-ads|ad-free|without-ads|vjs-ima|jw-ima)\b/i;
 
-          function isAdUrl(u) {
-            return typeof u === 'string' && AD_URL_RE.test(u);
+          function isAdOrPreviewUrl(u) {
+            return typeof u === 'string' && (AD_URL_RE.test(u) || PREVIEW_URL_RE.test(u));
+          }
+
+          function hasAdToken(str) {
+            if (!str || typeof str !== 'string') return false;
+            var cleaned = str.replace(SAFE_PLAYER_RE, ' ');
+            return AD_TOKEN_RE.test(cleaned);
           }
 
           function isAdVideoElement(el) {
             try {
               if (!el) return false;
               var src = el.currentSrc || el.src || '';
-              if (src && isAdUrl(src)) return true;
+              if (src && isAdOrPreviewUrl(src)) return true;
 
               // Check known player ad states & ad containers up the DOM tree
               var cur = el;
@@ -247,7 +433,7 @@ object VideoSniffer {
                 }
                 var idStr = typeof cur.id === 'string' ? cur.id : '';
                 var clsStr = typeof cur.className === 'string' ? cur.className : '';
-                if ((idStr && AD_TOKEN_RE.test(idStr)) || (clsStr && AD_TOKEN_RE.test(clsStr))) {
+                if (hasAdToken(idStr) || hasAdToken(clsStr)) {
                   return true;
                 }
                 cur = cur.parentElement;
@@ -261,8 +447,8 @@ object VideoSniffer {
                 }
               }
 
-              // Skip ultra-short muted autoplay ad bumpers/loops (<10s)
-              if (el.tagName === 'VIDEO' && el.muted && el.autoplay && el.duration > 0 && isFinite(el.duration) && el.duration < 10) {
+              // Skip short muted autoplay ad bumpers or thumbnail hover-preview loops
+              if (el.tagName === 'VIDEO' && el.muted && (el.autoplay || el.loop) && el.duration > 0 && isFinite(el.duration) && el.duration < 22) {
                 return true;
               }
             } catch (e) {}
@@ -272,7 +458,7 @@ object VideoSniffer {
           function findNearestVideoPermalink(el) {
             try {
               var cur = el;
-              var selectors = 'a[href*="/watch/?v="], a[href*="/watch?v="], a[href*="/reel/"], a[href*="/videos/"], a[href*="/share/v/"], a[href*="/share/r/"], a[href*="/video/"], a[href*="/status/"], a[href*="/shorts/"], a[href*="story_fbid="]';
+              var selectors = 'a[href*="/watch/?v="], a[href*="/watch?v="], a[href*="view_video.php?viewkey="], a[href*="/reel/"], a[href*="/videos/"], a[href*="/watch/"], a[href*="/share/v/"], a[href*="/share/r/"], a[href*="/video/"], a[href*="/video-"], a[href*="/status/"], a[href*="/shorts/"], a[href*="story_fbid="]';
               for (var depth = 0; cur && depth < 12; depth++) {
                 if (cur.querySelector) {
                   var link = cur.querySelector(selectors);
@@ -298,7 +484,7 @@ object VideoSniffer {
                 return;
               }
               var abs = new URL(url, location.href).href;
-              if (isAdUrl(abs)) return;
+              if (isAdOrPreviewUrl(abs)) return;
               if (window.MdmSniffer && window.MdmSniffer.onMediaUrl) {
                 window.MdmSniffer.onMediaUrl(abs, kind || 'media', location.href, document.title || '');
               }
@@ -322,7 +508,7 @@ object VideoSniffer {
               el.addEventListener(ev, function() {
                 if (isAdVideoElement(el)) return;
                 scanElement(el);
-                if (window.MdmSniffer && window.MdmSniffer.onVideoPlaying) {
+                if ((ev === 'play' || ev === 'playing') && window.MdmSniffer && window.MdmSniffer.onVideoPlaying) {
                   var target = findNearestVideoPermalink(el);
                   window.MdmSniffer.onVideoPlaying(target, document.title || '');
                 }
@@ -336,13 +522,13 @@ object VideoSniffer {
             for (var i = 0; i < els.length; i++) attachMediaListeners(els[i]);
           }
 
-          // Hook fetch() for dynamically loaded .m3u8 / .mpd / .mp4 streams (skipping ads)
+          // Hook fetch() for dynamically loaded .m3u8 / .mpd / .mp4 streams (skipping ads & hover previews)
           if (window.fetch) {
             var origFetch = window.fetch;
             window.fetch = function(input) {
               try {
                 var u = typeof input === 'string' ? input : (input && input.url);
-                if (u && !isAdUrl(u) && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(u)) {
+                if (u && !isAdOrPreviewUrl(u) && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(u)) {
                   reportMedia(u, 'fetch', null);
                 }
               } catch (e) {}
@@ -350,12 +536,12 @@ object VideoSniffer {
             };
           }
 
-          // Hook XMLHttpRequest.open() for HLS.js / Shaka / Dash.js players (skipping ads)
+          // Hook XMLHttpRequest.open() for HLS.js / Shaka / Dash.js players (skipping ads & hover previews)
           if (window.XMLHttpRequest) {
             var origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
               try {
-                if (typeof url === 'string' && !isAdUrl(url) && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(url)) {
+                if (typeof url === 'string' && !isAdOrPreviewUrl(url) && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(url)) {
                   reportMedia(url, 'xhr', null);
                 }
               } catch (e) {}
@@ -363,7 +549,7 @@ object VideoSniffer {
             };
           }
 
-          // Track SPA URL changes (YouTube, TikTok, Facebook, X, Instagram)
+          // Track SPA URL changes (YouTube, TikTok, Facebook, X, Instagram, etc.)
           var lastHref = location.href;
           setInterval(function() {
             if (location.href !== lastHref) {

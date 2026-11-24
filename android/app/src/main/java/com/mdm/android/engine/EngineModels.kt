@@ -35,6 +35,7 @@ data class DownloadTaskItem(
     val audioUrl: String? = null,
     val pageUrl: String? = null,
     val ytdlpFormatSelector: String? = null,
+    val withoutCookies: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
     val kind: DownloadKind,
     val status: DownloadStatus = DownloadStatus.PROBING,
@@ -99,6 +100,7 @@ data class QualityChoice(
     val streamUrl: String,
     val audioStreamUrl: String? = null,
     val ytdlpFormatSelector: String? = null,
+    val withoutCookies: Boolean = false,
     val headers: Map<String, String> = emptyMap()
 )
 

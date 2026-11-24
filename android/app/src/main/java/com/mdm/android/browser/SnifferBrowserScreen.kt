@@ -195,6 +195,7 @@ object BrowserSession {
     internal val tabs = mutableStateListOf(BrowserTabState(isIncognito = false))
     internal var activeTabId by mutableStateOf(tabs.first().id)
     internal val httpsFallbackHosts: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+    internal val incognitoVisitedUrls: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
 
     @Volatile internal var shieldConfig: ShieldConfig = ShieldConfig()
     @Volatile internal var autoPopup: Boolean = false
@@ -218,7 +219,8 @@ object BrowserSession {
             t.webView = null
         }
         if (hadIncognito) {
-            BrowserStore.clearCookiesAndSiteStorage()
+            BrowserStore.clearIncognitoSessionData(incognitoVisitedUrls.toSet(), hasOpenNormalPages = false)
+            incognitoVisitedUrls.clear()
         }
         callbacks = null
         tabs.clear()
@@ -281,10 +283,46 @@ fun SnifferBrowserScreen(
         SniffedKind.DIRECT_FILE -> 5
     }
 
-    fun addDetected(tab: BrowserTabState, media: SniffedMedia) {
-        // Defense-in-depth: never let an ad creative into the download list
-        if (media.kind != SniffedKind.DIRECT_FILE && VideoSniffer.isAdRequest(media.url)) return
-        if (tab.detectedMedia.any { it.url == media.url }) return
+    fun isGenericMediaTitle(t: String): Boolean {
+        val trimmed = t.trim()
+        return trimmed.isEmpty() ||
+            trimmed.equals("Incognito Tab", ignoreCase = true) ||
+            trimmed.equals("New Tab", ignoreCase = true) ||
+            trimmed.equals("Video Page", ignoreCase = true) ||
+            trimmed.equals("Detected Video", ignoreCase = true)
+    }
+
+    fun addDetected(tab: BrowserTabState, media: SniffedMedia, allowPrefetch: Boolean = true) {
+        // Defense-in-depth: never let an ad creative or silent hover preview into the download list
+        if (media.kind != SniffedKind.DIRECT_FILE &&
+            (VideoSniffer.isAdRequest(media.url) || VideoSniffer.isPreviewMediaUrl(media.url))
+        ) {
+            return
+        }
+
+        val existingIdx = tab.detectedMedia.indexOfFirst { it.url == media.url }
+        if (existingIdx >= 0) {
+            val prev = tab.detectedMedia[existingIdx]
+            val mergedHeaders = VideoSniffer.mergeHeaders(prev.headers, media.headers)
+            val betterTitle = if (isGenericMediaTitle(prev.pageTitle) && !isGenericMediaTitle(media.pageTitle)) {
+                media.pageTitle
+            } else {
+                prev.pageTitle
+            }
+            val updated = prev.copy(
+                pageTitle = betterTitle,
+                headers = mergedHeaders,
+                pageUrl = media.pageUrl.ifBlank { prev.pageUrl }
+            )
+            if (updated != prev) {
+                tab.detectedMedia[existingIdx] = updated
+            }
+            if (allowPrefetch && tab.id == BrowserSession.activeTabId && existingIdx == 0) {
+                VideoResolver.prefetchSniffed(context, updated)
+            }
+            return
+        }
+
         val newPrio = mediaPriority(media.kind)
         val insertIdx = tab.detectedMedia.indexOfFirst { mediaPriority(it.kind) > newPrio }
         if (insertIdx >= 0) {
@@ -297,7 +335,7 @@ fun SnifferBrowserScreen(
         }
         // Silently pre-warm quality resolutions for the top detected media of the active tab
         // so tapping "Download Video" opens the Download panel instantly!
-        if (tab.id == BrowserSession.activeTabId && tab.detectedMedia.firstOrNull()?.url == media.url) {
+        if (allowPrefetch && tab.id == BrowserSession.activeTabId && tab.detectedMedia.firstOrNull()?.url == media.url) {
             VideoResolver.prefetchSniffed(context, media)
         }
     }
@@ -323,18 +361,22 @@ fun SnifferBrowserScreen(
     fun applyCookiePolicy(wv: WebView, isIncognito: Boolean, cfg: ShieldConfig, host: String?) {
         val cm = CookieManager.getInstance()
         val shieldsUp = cfg.isUpForHost(host)
-        if (isIncognito) {
-            cm.setAcceptCookie(cfg.cookieMode != CookieBlockMode.BLOCK_ALL)
-            cm.setAcceptThirdPartyCookies(wv, false)
-        } else if (!shieldsUp || cfg.cookieMode == CookieBlockMode.ALLOW_ALL) {
-            cm.setAcceptCookie(true)
-            cm.setAcceptThirdPartyCookies(wv, true)
-        } else if (cfg.cookieMode == CookieBlockMode.BLOCK_THIRD_PARTY) {
-            cm.setAcceptCookie(true)
-            cm.setAcceptThirdPartyCookies(wv, false)
-        } else {
-            cm.setAcceptCookie(false)
-            cm.setAcceptThirdPartyCookies(wv, false)
+        when {
+            !shieldsUp || cfg.cookieMode == CookieBlockMode.ALLOW_ALL -> {
+                // Allow 1st-party + embedded 3rd-party player cookies (wiped on Incognito tab close)
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(wv, true)
+            }
+            cfg.cookieMode == CookieBlockMode.BLOCK_THIRD_PARTY -> {
+                // Brave default in both Normal & Incognito: allow 1st-party session/age/CSRF cookies, block 3rd-party trackers
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(wv, false)
+            }
+            else -> {
+                // Strict BLOCK_ALL mode (user explicitly requested zero cookies)
+                cm.setAcceptCookie(isIncognito && false)
+                cm.setAcceptThirdPartyCookies(wv, false)
+            }
         }
     }
 
@@ -352,7 +394,7 @@ fun SnifferBrowserScreen(
 
     fun buildWebViewForTab(tab: BrowserTabState): WebView {
         tab.webView?.let { return it }
-        val defaultUa = WebSettings.getDefaultUserAgent(context)
+        val defaultUa = VideoSniffer.cleanUserAgent(WebSettings.getDefaultUserAgent(context))
         val wv = WebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -363,7 +405,7 @@ fun SnifferBrowserScreen(
                 domStorageEnabled = true // cleared via WebStorage.deleteAllData() when Incognito closes
                 @Suppress("DEPRECATION")
                 databaseEnabled = !tab.isIncognito
-                cacheMode = if (tab.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+                cacheMode = WebSettings.LOAD_DEFAULT // cleared via clearCache(true) when Incognito closes
                 mediaPlaybackRequiresUserGesture = false
                 allowContentAccess = true
                 setSupportZoom(true)
@@ -435,9 +477,26 @@ fun SnifferBrowserScreen(
                     val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
                     val autoPopup = BrowserSession.autoPopup
                     post {
+                        if (tab.isIncognito && pageUrl.startsWith("http", true)) {
+                            BrowserSession.incognitoVisitedUrls.add(pageUrl)
+                        }
                         val cb = BrowserSession.callbacks
-                        VideoSniffer.detectCanonicalVideoPage(pageUrl, title, ua)?.let { canonical ->
+                        val canonical = VideoSniffer.detectCanonicalVideoPage(pageUrl, title, ua)
+                        if (canonical != null) {
                             addDetected(tab, canonical)
+                        } else if (tab.detectedMedia.isEmpty() && !VideoSniffer.isBareFeedOrSearchPage(pageUrl)) {
+                            // Universal fallback for unlisted video sites using MSE blob: streams
+                            addDetected(
+                                tab,
+                                SniffedMedia(
+                                    url = pageUrl,
+                                    pageUrl = pageUrl,
+                                    pageTitle = VideoSniffer.cleanDetectedTitle(title, tab.vTitle.ifBlank { "Video Page" }),
+                                    mimeType = "text/html",
+                                    kind = SniffedKind.VIDEO_PAGE,
+                                    headers = VideoSniffer.buildHeaders(pageUrl, pageUrl, emptyMap(), ua)
+                                )
+                            )
                         }
                         if (autoPopup &&
                             cb != null &&
@@ -456,6 +515,9 @@ fun SnifferBrowserScreen(
                 fun onPageUrlChanged(newUrl: String, title: String) {
                     val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
                     post {
+                        if (tab.isIncognito && newUrl.startsWith("http", true)) {
+                            BrowserSession.incognitoVisitedUrls.add(newUrl)
+                        }
                         val changed = !VideoSniffer.samePageIgnoringFragment(tab.url, newUrl)
                         tab.url = newUrl
                         tab.vUrl = newUrl
@@ -615,6 +677,9 @@ fun SnifferBrowserScreen(
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     if (url != null) {
+                        if (tab.isIncognito && url.startsWith("http", true)) {
+                            BrowserSession.incognitoVisitedUrls.add(url)
+                        }
                         val changed = !VideoSniffer.samePageIgnoringFragment(tab.url, url)
                         tab.url = url
                         tab.vUrl = url
@@ -632,8 +697,9 @@ fun SnifferBrowserScreen(
                             tab.autoPoppedForUrl = null
                         }
                         val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
+                        // Show button immediately, but wait for onPageFinished (Set-Cookie!) before prefetching
                         VideoSniffer.detectCanonicalVideoPage(url, tab.vTitle, ua)?.let {
-                            addDetected(tab, it)
+                            addDetected(tab, it, allowPrefetch = false)
                         }
                     }
                     tab.canGoBack = view?.canGoBack() == true
@@ -658,13 +724,17 @@ fun SnifferBrowserScreen(
                     view?.evaluateJavascript(VideoSniffer.SNIFFER_INJECTION_JS, null)
 
                     if (url != null) {
+                        if (tab.isIncognito && url.startsWith("http", true)) {
+                            BrowserSession.incognitoVisitedUrls.add(url)
+                        }
+                        runCatching { CookieManager.getInstance().flush() }
                         val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: tab.vTitle
                         tab.title = pageTitle
                         tab.vTitle = pageTitle
                         BrowserStore.recordHistory(pageTitle, url, tab.isIncognito)
                         val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
                         VideoSniffer.detectCanonicalVideoPage(url, pageTitle, ua)?.let {
-                            addDetected(tab, it)
+                            addDetected(tab, it, allowPrefetch = true)
                         }
                     }
                 }
@@ -1177,7 +1247,7 @@ fun SnifferBrowserScreen(
                                     enabled = !activeTab.showHome && activeTab.url.startsWith("http", true),
                                     onClick = {
                                         showMenu = false
-                                        val ua = if (activeTab.desktopMode) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
+                                        val ua = if (activeTab.desktopMode) DESKTOP_UA else VideoSniffer.cleanUserAgent(WebSettings.getDefaultUserAgent(context))
                                         val headers = VideoSniffer.buildHeaders(activeTab.url, activeTab.url, emptyMap(), ua)
                                         openQualityPicker(
                                             SniffedMedia(
@@ -1188,7 +1258,8 @@ fun SnifferBrowserScreen(
                                                 kind = SniffedKind.VIDEO_PAGE,
                                                 headers = headers
                                             ),
-                                            forceYtdlp = true
+                                            forceYtdlp = true,
+                                            bypassCache = true
                                         )
                                     }
                                 )
@@ -1215,7 +1286,11 @@ fun SnifferBrowserScreen(
                                         activeTab.desktopMode = !activeTab.desktopMode
                                         activeTab.vDesktop = activeTab.desktopMode
                                         activeTab.webView?.let { wv ->
-                                            wv.settings.userAgentString = if (activeTab.desktopMode) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
+                                            wv.settings.userAgentString = if (activeTab.desktopMode) {
+                                                DESKTOP_UA
+                                            } else {
+                                                VideoSniffer.cleanUserAgent(WebSettings.getDefaultUserAgent(context))
+                                            }
                                             wv.settings.useWideViewPort = activeTab.desktopMode
                                             wv.settings.loadWithOverviewMode = activeTab.desktopMode
                                             if (!activeTab.showHome) wv.reload()

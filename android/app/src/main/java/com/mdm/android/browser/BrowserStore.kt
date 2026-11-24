@@ -135,6 +135,39 @@ object BrowserStore {
         }
     }
 
+    /**
+     * Wipes cookies and session state created during Incognito browsing.
+     * If no Normal tabs have active pages open, wipes the entire cookie jar & WebStorage;
+     * otherwise removes all session cookies and expires cookies for every URL/domain visited in Incognito
+     * so logins in open Normal tabs stay intact.
+     */
+    fun clearIncognitoSessionData(visitedUrls: Set<String>, hasOpenNormalPages: Boolean) {
+        if (!hasOpenNormalPages) {
+            clearCookiesAndSiteStorage()
+            return
+        }
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.removeSessionCookies(null)
+            for (rawUrl in visitedUrls) {
+                val host = BailoaderShields.extractHost(rawUrl) ?: continue
+                val baseDomain = host.removePrefix("www.").removePrefix("m.").removePrefix("mobile.")
+                val origins = listOf("https://$host", "http://$host", "https://$baseDomain")
+                for (origin in origins) {
+                    val cookieStr = cm.getCookie(origin) ?: continue
+                    for (pair in cookieStr.split(';')) {
+                        val name = pair.substringBefore('=').trim()
+                        if (name.isNotEmpty()) {
+                            cm.setCookie(origin, "$name=; Max-Age=0; Path=/")
+                            cm.setCookie(origin, "$name=; Max-Age=0; Domain=.$baseDomain; Path=/")
+                        }
+                    }
+                }
+            }
+            cm.flush()
+        }
+    }
+
     private fun loadAll() {
         val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         _totalBlocked.value = prefs.getLong(KEY_BLOCKED_TOTAL, 0L)

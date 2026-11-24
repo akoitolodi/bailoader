@@ -183,7 +183,7 @@ class MdmUnitTests {
         )
         val topTikTok = tiktokChoices.first()
         assertEquals(720, topTikTok.height)
-        assertEquals("h264_720p", topTikTok.ytdlpFormatSelector)
+        assertTrue(topTikTok.ytdlpFormatSelector!!.startsWith("h264_720p/best[height<=720]"))
         assertEquals("Bailoader Multi-Conn", topTikTok.badge)
         assertEquals(DownloadKind.DIRECT, topTikTok.downloadKind)
         assertEquals("https://v16.tiktokcdn.com/video.mp4", topTikTok.streamUrl)
@@ -209,7 +209,7 @@ class MdmUnitTests {
         assertEquals(DownloadKind.HLS, topX.downloadKind)
         assertEquals("HLS · Rust", topX.badge)
         assertEquals("https://video.twimg.com/ext_tw_video/123/pu/pl/1080x1920.m3u8", topX.streamUrl)
-        assertEquals("hls-1080", topX.ytdlpFormatSelector)
+        assertTrue(topX.ytdlpFormatSelector!!.startsWith("hls-1080/best[height<=1080]"))
 
         // Case 1c: Direct file with WebView-provided knownSize resolves immediately with exact size
         val directInstant = VideoResolver.resolveDirectFile(
@@ -411,8 +411,8 @@ class MdmUnitTests {
         )
         assertNotNull(netscape)
         assertTrue(netscape!!.startsWith("# Netscape HTTP Cookie File"))
-        assertTrue(netscape.contains(".facebook.com\tTRUE\t/\tTRUE\t2147483647\tc_user\t999"))
-        assertTrue(netscape.contains(".facebook.com\tTRUE\t/\tTRUE\t2147483647\txs\tabc%3A123"))
+        assertTrue(netscape.contains(".facebook.com\tTRUE\t/\tFALSE\t2147483647\tc_user\t999"))
+        assertTrue(netscape.contains(".facebook.com\tTRUE\t/\tFALSE\t2147483647\txs\tabc%3A123"))
 
         // 4. Clean error formatting strips Deprecated Feature noise & clarifies Unsupported URL
         val rawScreenshotErr = """
@@ -481,6 +481,63 @@ class MdmUnitTests {
             "https://duckduckgo.com/?q=hello+world",
             com.mdm.android.browser.SearchEngine.DUCKDUCKGO.buildQueryUrl("hello world")
         )
+    }
+
+    @Test
+    fun incognitoUniversalSitesHeadersAndErrorDiagnosticsWork() {
+        // 1. Strip Android WebView `; wv)` and `Version/4.0 ` markers so sites treat Bailoader as real Chrome
+        val rawWvUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.81 Mobile Safari/537.36"
+        val cleanedUa = VideoSniffer.cleanUserAgent(rawWvUa)
+        assertFalse(cleanedUa.contains("; wv"))
+        assertFalse(cleanedUa.contains("Version/4.0"))
+        assertTrue(cleanedUa.contains("Chrome/131.0.6778.81 Mobile Safari/537.36"))
+
+        // 2. Preserve iframe sub-request lowercase `referer` & synthesize cross-origin `Origin` (MDM #769)
+        val headers = VideoSniffer.buildHeaders(
+            targetUrl = "https://cdn-edge.streamhost.net/hls/master.m3u8?token=xyz",
+            pageUrl = "https://moviesite.example/watch/episode-1",
+            extra = mapOf("referer" to "https://embedplayer.io/e/abc123"),
+            userAgent = rawWvUa
+        )
+        assertEquals("https://embedplayer.io/e/abc123", headers["Referer"])
+        assertEquals("https://embedplayer.io", headers["Origin"])
+        assertFalse(headers.containsKey("referer"))
+        assertFalse(headers["User-Agent"]!!.contains("; wv"))
+
+        // 3. Reject silent grid hover-preview clips while keeping full streams
+        assertTrue(VideoSniffer.isPreviewMediaUrl("https://ev-ph.phncdn.com/videos/202501/01/123/180P_225K_123_preview.mp4"))
+        assertTrue(VideoSniffer.isPreviewMediaUrl("https://cdn.site.com/mediabook/clip_123.webm"))
+        assertNull(
+            VideoSniffer.classifyNetworkRequest(
+                "https://cdn.site.com/mediabook/clip_123.webm",
+                "https://site.com/",
+                "Incognito Tab",
+                emptyMap(),
+                cleanedUa
+            )
+        )
+
+        // 4. Universal watch-page detection works across all video sites (zero content guardrails)
+        assertNotNull(VideoSniffer.detectCanonicalVideoPage("https://www.bilibili.com/video/BV1xx411c7mD/", "Bilibili", cleanedUa))
+        assertNotNull(VideoSniffer.detectCanonicalVideoPage("https://www.pornhub.com/view_video.php?viewkey=65a1b2c3d4", "Incognito Tab", cleanedUa))
+        assertNotNull(VideoSniffer.detectCanonicalVideoPage("https://www.xvideos.com/video.kabcdef123/sample_clip", "Clip", cleanedUa))
+        assertNotNull(VideoSniffer.detectCanonicalVideoPage("https://www.redgifs.com/watch/exampleclip", "Clip", cleanedUa))
+        assertNotNull(VideoSniffer.detectCanonicalVideoPage("https://streamable.com/abc123", "Streamable", cleanedUa))
+        // Bare home/search pages are still excluded
+        assertTrue(VideoSniffer.isBareFeedOrSearchPage("https://www.pornhub.com/"))
+        assertTrue(VideoSniffer.isBareFeedOrSearchPage("https://duckduckgo.com/?q=video"))
+        assertFalse(VideoSniffer.isBareFeedOrSearchPage("https://indie-cinema.org/films/short-film-2026"))
+
+        // 5. Shortener cookie domains map to canonical parent domains
+        val ytShortCookies = VideoResolver.buildNetscapeCookieContent("https://youtu.be/dQw4w9WgXcQ", "VISITOR_INFO1_LIVE=xyz")
+        assertTrue(ytShortCookies!!.contains(".youtube.com\tTRUE\t/\tFALSE\t2147483647\tVISITOR_INFO1_LIVE\txyz"))
+
+        // 6. Accurate error diagnostics: "Requested format is not available" & "404" are NOT misreported as removed!
+        val fmtErr = VideoResolver.formatUserError("ERROR: [youtube] dQw4w9WgXcQ: Requested format is not available.")
+        assertFalse(fmtErr.contains("has been removed", ignoreCase = true))
+        val err404 = VideoResolver.formatUserError("ERROR: Unable to download webpage: HTTP Error 404: Not Found")
+        assertTrue(err404.contains("404"))
+        assertFalse(err404.contains("has been removed", ignoreCase = true))
     }
 
     private fun setField(target: Any, name: String, value: Any?) {

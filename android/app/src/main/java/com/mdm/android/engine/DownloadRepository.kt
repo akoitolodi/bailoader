@@ -120,6 +120,7 @@ object DownloadRepository {
             audioUrl = choice.audioStreamUrl,
             pageUrl = pageUrl,
             ytdlpFormatSelector = choice.ytdlpFormatSelector,
+            withoutCookies = choice.withoutCookies,
             headers = choice.headers,
             kind = choice.downloadKind,
             status = DownloadStatus.PROBING,
@@ -276,48 +277,64 @@ object DownloadRepository {
                 val taskDir = File(staging, "yt_${task.id.take(8)}").apply { mkdirs() }
                 val stem = task.fileName.substringBeforeLast('.', task.fileName)
                 val outTemplate = File(taskDir, "$stem.%(ext)s").absolutePath
-                cookieFile = VideoResolver.writeTempCookieFile(
-                    appContext.cacheDir,
-                    task.url,
-                    task.headers["Cookie"]
-                )
+                val isYt = VideoResolver.isYoutubeHost(task.url)
+                val cookieHeader = VideoResolver.headerValue(task.headers, "Cookie")
+                if (!task.withoutCookies) {
+                    cookieFile = VideoResolver.writeTempCookieFile(
+                        appContext.cacheDir,
+                        task.url,
+                        cookieHeader,
+                        task.pageUrl
+                    )
+                }
+                val referer = VideoResolver.headerValue(task.headers, "Referer")
+                val origin = VideoResolver.headerValue(task.headers, "Origin")
+                val cleanUa = VideoResolver.headerValue(task.headers, "User-Agent")
+                    ?.let { com.mdm.android.browser.VideoSniffer.cleanUserAgent(it) }
+                    ?.takeIf { it.isNotBlank() && !isYt }
 
-                val req = YoutubeDLRequest(task.url).apply {
-                    addOption("--no-playlist")
-                    addOption("--no-warnings")
-                    addOption("--continue")
-                    addOption("--no-mtime")
-                    addOption("--socket-timeout", "15")
-                    addOption("--retries", "15")
-                    addOption("--fragment-retries", "15")
-                    addOption("--retry-sleep", "1")
-                    addOption("--file-access-retries", "5")
-                    addOption("--buffer-size", "64K")
-                    // Bypass single-stream throttling (YouTube googlevideo & CDN rate caps)
-                    addOption("--http-chunk-size", "10M")
-                    addOption("--concurrent-fragments", task.maxConnections.coerceIn(1, 32).toString())
-                    addOption("-o", outTemplate)
+                fun buildDownloadRequest(includeCookiesAndUa: Boolean): YoutubeDLRequest =
+                    YoutubeDLRequest(task.url).apply {
+                        addOption("--no-playlist")
+                        addOption("--no-warnings")
+                        addOption("--continue")
+                        addOption("--no-mtime")
+                        addOption("--socket-timeout", "15")
+                        addOption("--retries", "15")
+                        addOption("--fragment-retries", "15")
+                        addOption("--retry-sleep", "1")
+                        addOption("--file-access-retries", "5")
+                        addOption("--buffer-size", "64K")
+                        // Bypass YouTube googlevideo single-stream throttling without breaking non-Range CDNs
+                        if (isYt) {
+                            addOption("--http-chunk-size", "10M")
+                        }
+                        addOption("--concurrent-fragments", task.maxConnections.coerceIn(1, 32).toString())
+                        addOption("-o", outTemplate)
 
-                    if (extractMp3) {
-                        addOption("-f", task.ytdlpFormatSelector ?: "bestaudio/best")
-                        addOption("-x")
-                        addOption("--audio-format", "mp3")
-                        addOption("--audio-quality", "0")
-                    } else {
-                        task.ytdlpFormatSelector?.let { addOption("-f", it) }
-                        if (!task.isAudio) {
-                            addOption("--merge-output-format", "mp4")
+                        if (extractMp3) {
+                            addOption("-f", task.ytdlpFormatSelector ?: "bestaudio/best")
+                            addOption("-x")
+                            addOption("--audio-format", "mp3")
+                            addOption("--audio-quality", "0")
+                        } else {
+                            task.ytdlpFormatSelector?.let { addOption("-f", it) }
+                            if (!task.isAudio) {
+                                addOption("--merge-output-format", "mp4")
+                            }
+                        }
+
+                        val speedKb = _settings.value.speedLimitKbPerSec
+                        if (speedKb > 0) {
+                            addOption("--limit-rate", "${speedKb}K")
+                        }
+                        referer?.let { addOption("--referer", it) }
+                        origin?.let { addOption("--add-header", "Origin:$it") }
+                        if (includeCookiesAndUa) {
+                            cleanUa?.let { addOption("--user-agent", it) }
+                            cookieFile?.let { addOption("--cookies", it.absolutePath) }
                         }
                     }
-
-                    val speedKb = _settings.value.speedLimitKbPerSec
-                    if (speedKb > 0) {
-                        addOption("--limit-rate", "${speedKb}K")
-                    }
-                    task.headers["Referer"]?.let { addOption("--referer", it) }
-                    task.headers["User-Agent"]?.let { addOption("--user-agent", it) }
-                    cookieFile?.let { addOption("--cookies", it.absolutePath) }
-                }
 
                 updateTask(task.id) {
                     it.copy(
@@ -326,35 +343,51 @@ object DownloadRepository {
                     )
                 }
 
-                var sawCompleteStream = false
-                YoutubeDL.getInstance().execute(req, task.id) { progress, _, line ->
-                    val isMerging = line.contains("[Merger]", true) ||
-                        line.contains("[ExtractAudio]", true) ||
-                        line.contains("[Fixup", true)
-                    val parsedSpeed = parseYtdlpSpeed(line)
-                    val parsedTotal = parseYtdlpSize(line)
-                    val rawPct = progress.coerceIn(0f, 100f) / 100f
-                    if (rawPct >= 0.999f) sawCompleteStream = true
-                    // When merging split streams (video then audio), avoid jumping back to 0% visually
-                    val displayPct = if (sawCompleteStream && rawPct < 0.99f && !isMerging) {
-                        0.85f + rawPct * 0.14f
-                    } else {
-                        rawPct
-                    }
-
-                    updateTask(task.id) { cur ->
-                        if (cur.status == DownloadStatus.PAUSED) cur
-                        else {
-                            val effectiveTotal = if (!sawCompleteStream) (parsedTotal ?: cur.totalBytes) else cur.totalBytes
-                            val dlBytes = effectiveTotal?.let { (it * displayPct).toLong() } ?: cur.downloadedBytes
-                            cur.copy(
-                                status = if (isMerging) DownloadStatus.MERGING else DownloadStatus.DOWNLOADING,
-                                downloadedBytes = dlBytes,
-                                totalBytes = effectiveTotal,
-                                overrideProgress = displayPct,
-                                speedBytesPerSec = if (isMerging) 0L else (parsedSpeed ?: cur.speedBytesPerSec)
-                            )
+                fun runYtdlpAttempt(req: YoutubeDLRequest) {
+                    var sawCompleteStream = false
+                    YoutubeDL.getInstance().execute(req, task.id) { progress, _, line ->
+                        val isMerging = line.contains("[Merger]", true) ||
+                            line.contains("[ExtractAudio]", true) ||
+                            line.contains("[Fixup", true)
+                        val parsedSpeed = parseYtdlpSpeed(line)
+                        val parsedTotal = parseYtdlpSize(line)
+                        val rawPct = progress.coerceIn(0f, 100f) / 100f
+                        if (rawPct >= 0.999f) sawCompleteStream = true
+                        // When merging split streams (video then audio), avoid jumping back to 0% visually
+                        val displayPct = if (sawCompleteStream && rawPct < 0.99f && !isMerging) {
+                            0.85f + rawPct * 0.14f
+                        } else {
+                            rawPct
                         }
+
+                        updateTask(task.id) { cur ->
+                            if (cur.status == DownloadStatus.PAUSED) cur
+                            else {
+                                val effectiveTotal = if (!sawCompleteStream) (parsedTotal ?: cur.totalBytes) else cur.totalBytes
+                                val dlBytes = effectiveTotal?.let { (it * displayPct).toLong() } ?: cur.downloadedBytes
+                                cur.copy(
+                                    status = if (isMerging) DownloadStatus.MERGING else DownloadStatus.DOWNLOADING,
+                                    downloadedBytes = dlBytes,
+                                    totalBytes = effectiveTotal,
+                                    overrideProgress = displayPct,
+                                    speedBytesPerSec = if (isMerging) 0L else (parsedSpeed ?: cur.speedBytesPerSec)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val useCookiesInitially = !task.withoutCookies && (cookieFile != null || cleanUa != null)
+                try {
+                    runYtdlpAttempt(buildDownloadRequest(includeCookiesAndUa = useCookiesInitially))
+                } catch (firstErr: Exception) {
+                    val cur = _tasks.value.firstOrNull { it.id == task.id }
+                    if (cur?.status == DownloadStatus.PAUSED) return@launch
+                    if (useCookiesInitially) {
+                        Log.w(TAG, "yt-dlp task ${task.id} failed with cookies/UA (${firstErr.message}); retrying cleanly")
+                        runYtdlpAttempt(buildDownloadRequest(includeCookiesAndUa = false))
+                    } else {
+                        throw firstErr
                     }
                 }
 
@@ -434,18 +467,27 @@ object DownloadRepository {
                         else -> existing.status
                     }
 
-                    // Automatic fallback to yt-dlp if a direct/HLS CDN URL from a video page was rejected (403/410/DRM/AES)
+                    // Automatic fallback to yt-dlp if a direct/HLS stream failed in Rust (403/404/Live/Master/SAMPLE-AES)
+                    val fallbackUrl = existing.pageUrl
+                        ?.takeIf { it.startsWith("http", true) && !com.mdm.android.browser.VideoSniffer.isBareFeedOrSearchPage(it) }
+                        ?: existing.url.takeIf { existing.kind == DownloadKind.HLS }
                     if (mappedState == DownloadStatus.FAILED &&
                         (existing.kind == DownloadKind.DIRECT || existing.kind == DownloadKind.HLS) &&
-                        !existing.pageUrl.isNullOrBlank() &&
-                        !existing.ytdlpFormatSelector.isNullOrBlank() &&
+                        (existing.isVideo || existing.isAudio || existing.kind == DownloadKind.HLS) &&
+                        !fallbackUrl.isNullOrBlank() &&
                         ytdlpFallbackAttempted.add(existing.id)
                     ) {
-                        Log.w(TAG, "${existing.kind} Rust download failed for ${existing.id}; falling back to yt-dlp (${existing.pageUrl})")
+                        Log.w(TAG, "${existing.kind} Rust download failed for ${existing.id}; falling back to yt-dlp ($fallbackUrl)")
                         NativeEngine.removeDownload(existing.id)
                         stallTrackers.remove(existing.id)
+                        val defaultSelector = if (existing.isAudio) "bestaudio/best" else "bestvideo+bestaudio/best"
                         val fallbackTask = existing.copy(
-                            url = existing.pageUrl,
+                            url = fallbackUrl,
+                            ytdlpFormatSelector = if (fallbackUrl == existing.pageUrl) {
+                                existing.ytdlpFormatSelector ?: defaultSelector
+                            } else {
+                                "best"
+                            },
                             kind = DownloadKind.YTDLP_DIRECT,
                             status = DownloadStatus.PROBING,
                             error = null
