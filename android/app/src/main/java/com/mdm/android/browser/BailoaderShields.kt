@@ -1,11 +1,24 @@
 package com.mdm.android.browser
 
 import java.net.URI
+import java.net.URLEncoder
 
 enum class CookieBlockMode(val label: String, val description: String) {
     BLOCK_THIRD_PARTY("Block 3rd-Party", "Blocks cross-site tracking cookies (Brave default)"),
     BLOCK_ALL("Block All Cookies", "Strict mode: blocks all site cookies"),
     ALLOW_ALL("Allow All Cookies", "Allows all cookies (use if a site login breaks)")
+}
+
+enum class SearchEngine(val label: String, private val template: String) {
+    DUCKDUCKGO("DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+    BRAVE("Brave Search", "https://search.brave.com/search?q=%s"),
+    GOOGLE("Google", "https://www.google.com/search?q=%s"),
+    STARTPAGE("Startpage", "https://www.startpage.com/do/search?q=%s");
+
+    fun buildQueryUrl(query: String): String {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        return template.replace("%s", encoded)
+    }
 }
 
 data class ShieldConfig(
@@ -16,6 +29,7 @@ data class ShieldConfig(
     val upgradeHttps: Boolean = true,
     val stripTrackingParams: Boolean = true,
     val blockFingerprintingAndPopups: Boolean = true,
+    val searchEngine: SearchEngine = SearchEngine.DUCKDUCKGO,
     val disabledDomains: Set<String> = emptySet()
 ) {
     fun isUpForHost(host: String?): Boolean {
@@ -27,7 +41,7 @@ data class ShieldConfig(
 
 /**
  * Brave-inspired privacy & ad-blocking engine ("Bailoader Shields"):
- * - Blocks 200+ ad, tracker, telemetry, popunder, session-replay, and crypto-miner hosts
+ * - Blocks 260+ ad, video-ad (IMA/VAST/VPAID), tracker, telemetry, popunder, session-replay, and crypto-miner hosts
  * - Blocks ad/tracker URL path patterns
  * - Strips URL tracking parameters (`utm_*`, `fbclid`, `gclid`, `si`, `igshid`, etc.)
  * - Upgrades insecure `http://` navigations to `https://`
@@ -37,17 +51,25 @@ data class ShieldConfig(
 object BailoaderShields {
 
     private val BLOCKED_HOSTS = setOf(
-        // Major Ad Networks
+        // Major Display & Video Ad Networks (Google IMA / DoubleClick / VAST / VPAID)
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adservice.google.com", "pagead2.googlesyndication.com", "tpc.googlesyndication.com",
+        "video-ad-stats.googlesyndication.com", "imasdk.googleapis.com",
+        "2mdn.net", "gcdn.2mdn.net", "s0.2mdn.net", "redirector.gvt1.com",
         "ads.youtube.com", "ad.doubleclick.net", "securepubads.g.doubleclick.net",
+        "pubads.g.doubleclick.net", "adclick.g.doubleclick.net",
+        "googleads.g.doubleclick.net", "googleads4.g.doubleclick.net",
         "partner.googleadservices.com", "fundingchoicesmessages.google.com",
         "amazon-adsystem.com", "aax.amazon-adsystem.com", "fls-na.amazon-adsystem.com",
         "adnxs.com", "ib.adnxs.com", "rubiconproject.com", "fastlane.rubiconproject.com",
         "pubmatic.com", "ads.pubmatic.com", "openx.net", "casalemedia.com", "indexww.com",
         "criteo.com", "criteo.net", "bidswitch.net", "smartadserver.com", "yieldmo.com",
         "sharethrough.com", "triplelift.com", "33across.com", "sonobi.com", "spotxchange.com",
-        "teads.tv", "outbrain.com", "widgets.outbrain.com", "taboola.com", "cdn.taboola.com",
+        "spotx.tv", "fwmrm.net", "v.fwmrm.net", "freewheel.tv", "stickyadstv.com", "ads.stickyadstv.com",
+        "teads.tv", "sync.teads.tv", "vidazoo.com", "vdo.ai", "brid.tv", "jwpltx.com",
+        "adswizz.com", "tritondigital.com", "tubemogul.com", "adap.tv", "liverail.com",
+        "celtra.com", "extremereach.io", "ad-delivery.net", "streamad.net",
+        "outbrain.com", "widgets.outbrain.com", "taboola.com", "cdn.taboola.com",
         "trc.taboola.com", "mgid.com", "revcontent.com", "zergnet.com", "zemanta.com",
         "adroll.com", "advertising.com", "adcolony.com", "applovin.com", "unityads.unity3d.com",
         "vungle.com", "ironsrc.com", "inmobi.com", "mopub.com", "flurry.com", "tapjoy.com",
@@ -57,14 +79,18 @@ object BailoaderShields {
         "moatads.com", "doubleverify.com", "adsafeprotected.com", "iasds01.com", "gumgum.com",
         "lijit.com", "sovrn.com", "kargo.com", "nativo.com", "connatix.com", "primis.tech",
         "aniview.com", "springserve.com", "lkqd.net", "brightroll.com", "tremorhub.com",
-        // Popunder / Aggressive Mobile Ads
+        // Social Ad Subdomains
+        "ads.tiktok.com", "ads-sg.tiktok.com", "v16-ad.tiktokcdn.com",
+        "ads.instagram.com", "ads.reddit.com", "ads.twitch.tv",
+        // Popunder / Aggressive Mobile & Streaming Video Ads
         "popads.net", "popcash.net", "propellerads.com", "propellerclick.com", "onclickads.net",
         "onclickmax.com", "adsterra.com", "highperformanceformat.com", "profitablegatecpm.com",
         "exoclick.com", "exosrv.com", "realsrv.com", "juicyads.com", "trafficjunky.net",
-        "trafficfactory.biz", "trafficstars.com", "admaven.com", "hilltopads.net", "clickadu.com",
-        "adcash.com", "zeropark.com", "richpush.co", "evadav.com", "pushame.com", "mgid.com",
-        "tsyndicate.com", "syndication.exdynsrv.com", "a.realsrv.com", "acscdn.com", "alwingulla.com",
-        "betterbannerscloud.com", "dolohen.com", "go.onclasrv.com", "oclasrv.com", "pemsrv.com",
+        "trafficjunky.com", "trafficfactory.biz", "trafficstars.com", "admaven.com",
+        "hilltopads.net", "clickadu.com", "adcash.com", "zeropark.com", "richpush.co",
+        "evadav.com", "pushame.com", "tsyndicate.com", "syndication.exdynsrv.com",
+        "a.realsrv.com", "acscdn.com", "alwingulla.com", "betterbannerscloud.com",
+        "dolohen.com", "go.onclasrv.com", "oclasrv.com", "pemsrv.com",
         // Analytics, Telemetry, Session Replay & Fingerprinting
         "google-analytics.com", "ssl.google-analytics.com", "www.google-analytics.com",
         "analytics.google.com", "googletagmanager.com", "googletagservices.com",
@@ -96,7 +122,8 @@ object BailoaderShields {
     )
 
     private val BLOCKED_URL_PATTERNS = listOf(
-        "/pagead/", "/adserver/", "/adservice/", "/ads/js/", "/ad_banner", "/popunder",
+        "/pagead/", "/gampad/", "/adserver/", "/adservice/", "/ads/js/", "/ad_banner", "/popunder",
+        "/vast/", "/vpaid/", "/preroll/", "/midroll/", "/postroll/", "/adtag", "vast.xml", "ima3.js",
         "adsbygoogle.js", "fbevents.js", "gtag/js", "gtm.js", "analytics.js",
         "prebid.js", "gpt.js", "pubads_impl", "pixel.gif", "/tr?id=", "/collect?v=",
         "beacon.min.js", "sentry.min.js", "/track.js", "/tracker.js"
@@ -118,25 +145,14 @@ object BailoaderShields {
     }
 
     /**
-     * Returns the matched blocked domain/reason if [requestUrl] should be blocked by Bailoader Shields,
-     * or `null` if allowed.
+     * Unconditional ad/tracker/video-ad-server check (independent of per-site Shields settings),
+     * used by both Shields blocking and [VideoSniffer] so ad creatives never pollute the download panel.
      */
-    fun matchBlockedReason(
-        requestUrl: String,
-        pageUrl: String,
-        config: ShieldConfig
-    ): String? {
-        if (!config.blockAdsAndTrackers) return null
-        val pageHost = extractHost(pageUrl)
-        if (!config.isUpForHost(pageHost)) return null
-
+    fun matchAdOrTrackerHost(requestUrl: String): String? {
         val reqUri = runCatching { URI(requestUrl) }.getOrNull() ?: return null
         val reqHost = reqUri.host?.lowercase() ?: return null
 
-        // Never block the main page's own exact root host for HTML navigation
-        if (requestUrl == pageUrl) return null
-
-        // 1. Exact or subdomain match against 200+ ad/tracker hosts
+        // 1. Exact or subdomain match against 260+ ad/video-ad/tracker hosts
         var candidate = reqHost
         while (candidate.isNotEmpty()) {
             if (candidate in BLOCKED_HOSTS) {
@@ -147,11 +163,14 @@ object BailoaderShields {
             candidate = candidate.substring(dot + 1)
         }
 
-        // 2. Heuristic ad/tracker subdomain prefixes (e.g. ads.example.com, tracker.example.com)
+        // 2. Heuristic ad/tracker subdomain prefixes (e.g. ads.example.com, adserver.example.com)
         if (reqHost.startsWith("ads.") || reqHost.startsWith("ad.") ||
-            reqHost.startsWith("adserver.") || reqHost.startsWith("metrics.") ||
-            reqHost.startsWith("telemetry.") || reqHost.startsWith("pixel.") ||
-            reqHost.startsWith("track.") || reqHost.startsWith("tracker.")
+            reqHost.startsWith("adserver.") || reqHost.startsWith("adservice.") ||
+            reqHost.startsWith("adcdn.") || reqHost.startsWith("admedia.") ||
+            reqHost.startsWith("advideo.") || reqHost.startsWith("vast.") ||
+            reqHost.startsWith("metrics.") || reqHost.startsWith("telemetry.") ||
+            reqHost.startsWith("pixel.") || reqHost.startsWith("track.") ||
+            reqHost.startsWith("tracker.")
         ) {
             return reqHost
         }
@@ -164,6 +183,25 @@ object BailoaderShields {
             }
         }
         return null
+    }
+
+    /**
+     * Returns the matched blocked domain/reason if [requestUrl] should be blocked by Bailoader Shields,
+     * or `null` if allowed.
+     */
+    fun matchBlockedReason(
+        requestUrl: String,
+        pageUrl: String,
+        config: ShieldConfig
+    ): String? {
+        if (!config.blockAdsAndTrackers) return null
+        val pageHost = extractHost(pageUrl)
+        if (!config.isUpForHost(pageHost)) return null
+
+        // Never block the main page's own exact URL
+        if (requestUrl == pageUrl) return null
+
+        return matchAdOrTrackerHost(requestUrl)
     }
 
     /**

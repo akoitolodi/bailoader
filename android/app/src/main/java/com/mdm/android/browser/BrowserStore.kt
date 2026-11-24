@@ -79,7 +79,7 @@ object BrowserStore {
     fun incrementBlocked() {
         val next = _totalBlocked.value + 1L
         _totalBlocked.value = next
-        if (initialized && next % 5L == 0L) {
+        if (initialized && (next <= 10L || next % 3L == 0L)) {
             appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putLong(KEY_BLOCKED_TOTAL, next)
@@ -158,6 +158,9 @@ object BrowserStore {
                     upgradeHttps = o.optBoolean("upgradeHttps", true),
                     stripTrackingParams = o.optBoolean("stripTrackingParams", true),
                     blockFingerprintingAndPopups = o.optBoolean("blockFingerprintingAndPopups", true),
+                    searchEngine = runCatching {
+                        SearchEngine.valueOf(o.optString("searchEngine", SearchEngine.DUCKDUCKGO.name))
+                    }.getOrDefault(SearchEngine.DUCKDUCKGO),
                     disabledDomains = disabled
                 )
             }
@@ -169,9 +172,12 @@ object BrowserStore {
                 _bookmarks.value = buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
                         val o = arr.getJSONObject(i)
-                        add(BookmarkItem(o.optString("title"), o.optString("url"), o.optLong("addedAt")))
+                        val u = o.optString("url")
+                        if (u.isNotBlank()) {
+                            add(BookmarkItem(o.optString("title"), u, o.optLong("addedAt")))
+                        }
                     }
-                }
+                }.distinctBy { it.url }
             }
         }
 
@@ -181,9 +187,12 @@ object BrowserStore {
                 _history.value = buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
                         val o = arr.getJSONObject(i)
-                        add(HistoryItem(o.optString("title"), o.optString("url"), o.optLong("visitedAt")))
+                        val u = o.optString("url")
+                        if (u.isNotBlank()) {
+                            add(HistoryItem(o.optString("title"), u, o.optLong("visitedAt")))
+                        }
                     }
-                }
+                }.distinctBy { it.url }
             }
         }
     }
@@ -198,6 +207,7 @@ object BrowserStore {
             put("upgradeHttps", cfg.upgradeHttps)
             put("stripTrackingParams", cfg.stripTrackingParams)
             put("blockFingerprintingAndPopups", cfg.blockFingerprintingAndPopups)
+            put("searchEngine", cfg.searchEngine.name)
             put("disabledDomains", JSONArray(cfg.disabledDomains.toList()))
         }
         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

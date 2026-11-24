@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import com.mdm.android.MdmApplication
 import com.mdm.android.browser.BrowserStore
 import com.mdm.android.browser.CookieBlockMode
+import com.mdm.android.browser.SearchEngine
 import com.mdm.android.engine.DownloadRepository
 import com.mdm.android.engine.NativeEngine
 import com.mdm.android.overlay.FloatingBubbleService
@@ -254,6 +255,26 @@ fun SettingsScreen() {
                             selected = shieldConfig.cookieMode == mode,
                             onClick = { BrowserStore.updateShields { it.copy(cookieMode = mode) } },
                             label = { Text(mode.label) }
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Default Search Engine",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SearchEngine.entries.forEach { engine ->
+                        FilterChip(
+                            selected = shieldConfig.searchEngine == engine,
+                            onClick = { BrowserStore.updateShields { it.copy(searchEngine = engine) } },
+                            label = { Text(engine.label) }
                         )
                     }
                 }

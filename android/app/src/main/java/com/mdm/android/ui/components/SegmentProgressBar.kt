@@ -43,7 +43,7 @@ fun SegmentProgressBar(
     }
 
     if (status == DownloadStatus.PROBING || status == DownloadStatus.MERGING ||
-        (status == DownloadStatus.DOWNLOADING && (totalBytes == null || totalBytes <= 0L))
+        (status == DownloadStatus.DOWNLOADING && (totalBytes == null || totalBytes <= 0L) && progressFraction <= 0f)
     ) {
         LinearProgressIndicator(
             modifier = modifier

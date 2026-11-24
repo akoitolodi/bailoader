@@ -1,9 +1,15 @@
 package com.mdm.android.browser
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.http.SslError
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -46,6 +52,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -87,6 +94,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -174,6 +182,8 @@ internal interface BrowserUiCallbacks {
     fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean = false)
     fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?)
     fun onHideFullscreen()
+    fun onOpenInNewTab(url: String, incognito: Boolean)
+    fun onLongPressTarget(target: LongPressTarget)
 }
 
 /**
@@ -249,6 +259,7 @@ fun SnifferBrowserScreen(
     var showFindBar by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var showDetectedListSheet by remember { mutableStateOf(false) }
+    var longPressTarget by remember { mutableStateOf<LongPressTarget?>(null) }
     var isAddressFocused by remember { mutableStateOf(false) }
 
     // Fullscreen HTML5 video overlay
@@ -261,13 +272,28 @@ fun SnifferBrowserScreen(
     var pickerResolved by remember { mutableStateOf<ResolvedMedia?>(null) }
     var pickerError by remember { mutableStateOf<String?>(null) }
 
+    fun mediaPriority(kind: SniffedKind): Int = when (kind) {
+        SniffedKind.VIDEO_PAGE -> 0
+        SniffedKind.HLS -> 1
+        SniffedKind.DASH -> 2
+        SniffedKind.DIRECT_VIDEO -> 3
+        SniffedKind.DIRECT_AUDIO -> 4
+        SniffedKind.DIRECT_FILE -> 5
+    }
+
     fun addDetected(tab: BrowserTabState, media: SniffedMedia) {
-        if (tab.detectedMedia.none { it.url == media.url }) {
-            if (media.kind == SniffedKind.HLS || media.kind == SniffedKind.VIDEO_PAGE) {
-                tab.detectedMedia.add(0, media)
-            } else {
-                tab.detectedMedia.add(media)
-            }
+        // Defense-in-depth: never let an ad creative into the download list
+        if (media.kind != SniffedKind.DIRECT_FILE && VideoSniffer.isAdRequest(media.url)) return
+        if (tab.detectedMedia.any { it.url == media.url }) return
+        val newPrio = mediaPriority(media.kind)
+        val insertIdx = tab.detectedMedia.indexOfFirst { mediaPriority(it.kind) > newPrio }
+        if (insertIdx >= 0) {
+            tab.detectedMedia.add(insertIdx, media)
+        } else {
+            tab.detectedMedia.add(media)
+        }
+        if (tab.detectedMedia.size > 25) {
+            tab.detectedMedia.removeAt(tab.detectedMedia.lastIndex)
         }
     }
 
@@ -281,29 +307,6 @@ fun SnifferBrowserScreen(
             pickerLoading = false
             res.onSuccess { pickerResolved = it }
                 .onFailure { pickerError = VideoResolver.formatUserError(it.message) }
-        }
-    }
-
-    // Keep live UI callbacks & settings synced into BrowserSession so preserved WebViews always
-    // dispatch to the currently active Compose scope and state!
-    SideEffect {
-        BrowserSession.shieldConfig = shieldConfig
-        BrowserSession.autoPopup = settings.autoPopupOnVideoPlay
-        BrowserSession.callbacks = object : BrowserUiCallbacks {
-            override val isAddressFocused: Boolean get() = isAddressFocused
-            override val isPickerOpen: Boolean get() = pickerTarget != null
-            override fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean) {
-                openQualityPicker(media, forceYtdlp)
-            }
-            override fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?) {
-                fullscreenView = view
-                fullscreenCallback = callback
-            }
-            override fun onHideFullscreen() {
-                fullscreenCallback?.onCustomViewHidden()
-                fullscreenCallback = null
-                fullscreenView = null
-            }
         }
     }
 
@@ -356,10 +359,52 @@ fun SnifferBrowserScreen(
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 userAgentString = if (tab.desktopMode) DESKTOP_UA else defaultUa
             }
             applyCookiePolicy(this, tab.isIncognito, BrowserSession.shieldConfig, null)
+
+            // Long-press any link or image to download with Bailoader, open in new/Incognito tab, or copy URL
+            setOnLongClickListener { view ->
+                val web = view as? WebView ?: return@setOnLongClickListener false
+                val hit = web.hitTestResult
+                when (hit.type) {
+                    WebView.HitTestResult.SRC_ANCHOR_TYPE -> {
+                        val u = hit.extra
+                        if (!u.isNullOrBlank() && u.startsWith("http", true)) {
+                            BrowserSession.callbacks?.onLongPressTarget(LongPressTarget(u, isImage = false))
+                            return@setOnLongClickListener true
+                        }
+                    }
+                    WebView.HitTestResult.IMAGE_TYPE -> {
+                        val u = hit.extra
+                        if (!u.isNullOrBlank() && u.startsWith("http", true)) {
+                            BrowserSession.callbacks?.onLongPressTarget(LongPressTarget(u, isImage = true))
+                            return@setOnLongClickListener true
+                        }
+                    }
+                    WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                        val fallbackImg = hit.extra
+                        val handler = Handler(Looper.getMainLooper()) { m ->
+                            val linkUrl = m.data.getString("url")
+                            val imgUrl = m.data.getString("src") ?: fallbackImg
+                            val chosen = linkUrl?.takeIf { it.startsWith("http", true) }
+                                ?: imgUrl?.takeIf { it.startsWith("http", true) }
+                            if (chosen != null) {
+                                BrowserSession.callbacks?.onLongPressTarget(
+                                    LongPressTarget(chosen, isImage = chosen == imgUrl && linkUrl.isNullOrBlank())
+                                )
+                            }
+                            true
+                        }
+                        web.requestFocusNodeHref(Message.obtain(handler))
+                        return@setOnLongClickListener true
+                    }
+                }
+                false
+            }
 
             val jsBridge = object {
                 @JavascriptInterface
@@ -446,6 +491,53 @@ fun SnifferBrowserScreen(
 
                 override fun onHideCustomView() {
                     BrowserSession.callbacks?.onHideFullscreen()
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    // Block unsolicited JS popups/popunders; allow user-clicked target=_blank links in a new tab
+                    if (!isUserGesture) {
+                        tab.blockedCount += 1
+                        BrowserStore.incrementBlocked()
+                        return false
+                    }
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val temp = WebView(context)
+                    temp.webViewClient = object : WebViewClient() {
+                        private var handled = false
+                        private fun routeUrl(targetUrl: String) {
+                            if (handled) return
+                            handled = true
+                            val blockedHost = BailoaderShields.matchAdOrTrackerHost(targetUrl)
+                            if (blockedHost != null) {
+                                tab.blockedCount += 1
+                                if (blockedHost !in tab.blockedDomains && tab.blockedDomains.size < 30) {
+                                    tab.blockedDomains.add(blockedHost)
+                                }
+                                BrowserStore.incrementBlocked()
+                            } else if (targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true)) {
+                                BrowserSession.callbacks?.onOpenInNewTab(targetUrl, tab.isIncognito)
+                            }
+                            temp.destroy()
+                        }
+
+                        override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                            val u = req?.url?.toString()
+                            if (!u.isNullOrBlank()) routeUrl(u)
+                            return true
+                        }
+
+                        override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
+                            if (!url.isNullOrBlank()) routeUrl(url)
+                        }
+                    }
+                    transport.webView = temp
+                    resultMsg.sendToTarget()
+                    return true
                 }
             }
 
@@ -593,7 +685,7 @@ fun SnifferBrowserScreen(
                         }
                     }
 
-                    // Sniff HLS / DASH / direct video & audio streams
+                    // Sniff real HLS / DASH / direct video & audio streams (ads are strictly rejected inside classifyNetworkRequest)
                     val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
                     val sniffed = VideoSniffer.classifyNetworkRequest(
                         requestUrl = reqUrl,
@@ -643,7 +735,7 @@ fun SnifferBrowserScreen(
         val rawTarget = when {
             trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true) -> trimmed
             trimmed.contains('.') && !trimmed.contains(' ') -> "https://$trimmed"
-            else -> "https://duckduckgo.com/?q=${URLEncoder.encode(trimmed, "UTF-8")}"
+            else -> shieldConfig.searchEngine.buildQueryUrl(trimmed)
         }
         val target = BailoaderShields.cleanTrackingParams(
             maybeUpgradeSafe(tab, rawTarget, shieldConfig),
@@ -666,6 +758,36 @@ fun SnifferBrowserScreen(
         tabs.add(t)
         BrowserSession.activeTabId = t.id
         return t
+    }
+
+    // Keep live UI callbacks & settings synced into BrowserSession so preserved WebViews always
+    // dispatch to the currently active Compose scope and state!
+    SideEffect {
+        BrowserSession.shieldConfig = shieldConfig
+        BrowserSession.autoPopup = settings.autoPopupOnVideoPlay
+        BrowserSession.callbacks = object : BrowserUiCallbacks {
+            override val isAddressFocused: Boolean get() = isAddressFocused
+            override val isPickerOpen: Boolean get() = pickerTarget != null
+            override fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean) {
+                openQualityPicker(media, forceYtdlp)
+            }
+            override fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?) {
+                fullscreenView = view
+                fullscreenCallback = callback
+            }
+            override fun onHideFullscreen() {
+                fullscreenCallback?.onCustomViewHidden()
+                fullscreenCallback = null
+                fullscreenView = null
+            }
+            override fun onOpenInNewTab(url: String, incognito: Boolean) {
+                val created = createNewTab(incognito)
+                navigateTab(created, url)
+            }
+            override fun onLongPressTarget(target: LongPressTarget) {
+                longPressTarget = target
+            }
+        }
     }
 
     fun closeTab(id: String) {
@@ -1032,6 +1154,27 @@ fun SnifferBrowserScreen(
                                     onClick = {
                                         showMenu = false
                                         showHistorySheet = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Inspect / Download Page") },
+                                    leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null, tint = MdmEmerald) },
+                                    enabled = !activeTab.showHome && activeTab.url.startsWith("http", true),
+                                    onClick = {
+                                        showMenu = false
+                                        val ua = if (activeTab.desktopMode) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
+                                        val headers = VideoSniffer.buildHeaders(activeTab.url, activeTab.url, emptyMap(), ua)
+                                        openQualityPicker(
+                                            SniffedMedia(
+                                                url = activeTab.url,
+                                                pageUrl = activeTab.url,
+                                                pageTitle = activeTab.title,
+                                                mimeType = "text/html",
+                                                kind = SniffedKind.VIDEO_PAGE,
+                                                headers = headers
+                                            ),
+                                            forceYtdlp = true
+                                        )
                                     }
                                 )
                                 DropdownMenuItem(
@@ -1416,6 +1559,45 @@ fun SnifferBrowserScreen(
         )
     }
 
+    // Long-press link / image context menu sheet
+    if (longPressTarget != null) {
+        val lp = longPressTarget!!
+        LinkLongPressSheet(
+            target = lp,
+            onDownloadWithBailoader = { targetUrl, isImg ->
+                val ua = if (activeTab.desktopMode) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
+                val headers = VideoSniffer.buildHeaders(targetUrl, activeTab.url, emptyMap(), ua)
+                val kind = when {
+                    isImg || VideoResolver.isDirectFileUrl(targetUrl) -> SniffedKind.DIRECT_FILE
+                    VideoResolver.isHlsUrl(targetUrl) -> SniffedKind.HLS
+                    VideoResolver.isDashUrl(targetUrl) -> SniffedKind.DASH
+                    VideoSniffer.detectCanonicalVideoPage(targetUrl, activeTab.title, ua) != null -> SniffedKind.VIDEO_PAGE
+                    else -> SniffedKind.DIRECT_FILE
+                }
+                openQualityPicker(
+                    SniffedMedia(
+                        url = targetUrl,
+                        pageUrl = if (kind == SniffedKind.VIDEO_PAGE) targetUrl else activeTab.url,
+                        pageTitle = activeTab.title,
+                        mimeType = if (isImg) "image/*" else "application/octet-stream",
+                        kind = kind,
+                        headers = headers
+                    )
+                )
+            },
+            onOpenNewTab = { targetUrl, incognito ->
+                val created = createNewTab(incognito)
+                navigateTab(created, targetUrl)
+            },
+            onCopyUrl = { targetUrl ->
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Link", targetUrl))
+                Toast.makeText(context, "Copied link", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { longPressTarget = null }
+        )
+    }
+
     // Multiple detected videos chooser sheet
     if (showDetectedListSheet) {
         ModalBottomSheet(onDismissRequest = { showDetectedListSheet = false }) {
@@ -1424,17 +1606,31 @@ fun SnifferBrowserScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 18.dp, vertical = 8.dp)
             ) {
-                Text(
-                    text = "Detected Media on Page (${activeTab.detectedMedia.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Detected Media on Page (${activeTab.detectedMedia.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    TextButton(
+                        onClick = {
+                            activeTab.detectedMedia.clear()
+                            showDetectedListSheet = false
+                        }
+                    ) {
+                        Text("Clear")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 LazyColumn(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(activeTab.detectedMedia, key = { it.url }) { item ->
+                    itemsIndexed(activeTab.detectedMedia, key = { idx, it -> "${idx}_${it.url}" }) { _, item ->
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1448,7 +1644,7 @@ fun SnifferBrowserScreen(
                             )
                         ) {
                             Row(
-                                modifier = Modifier.padding(12.dp),
+                                modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Box(
@@ -1479,6 +1675,21 @@ fun SnifferBrowserScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        activeTab.detectedMedia.remove(item)
+                                        if (activeTab.detectedMedia.isEmpty()) {
+                                            showDetectedListSheet = false
+                                        }
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "Dismiss",
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }

@@ -26,7 +26,9 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -35,6 +37,8 @@ import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -141,6 +145,7 @@ fun DownloadsScreen() {
                 .padding(innerPadding)
         ) {
             // Header
+            var showBatchMenu by remember { mutableStateOf(false) }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -148,7 +153,7 @@ fun DownloadsScreen() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Bailoader Downloads",
                         style = MaterialTheme.typography.headlineSmall,
@@ -160,28 +165,70 @@ fun DownloadsScreen() {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (totalSpeed > 0) {
-                    Surface(
-                        color = MdmEmerald.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (totalSpeed > 0) {
+                        Surface(
+                            color = MdmEmerald.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(16.dp)
                         ) {
-                            Icon(
-                                Icons.Rounded.Bolt,
-                                contentDescription = null,
-                                tint = MdmEmerald,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = FormatUtils.speed(totalSpeed),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = MdmEmerald
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Bolt,
+                                    contentDescription = null,
+                                    tint = MdmEmerald,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = FormatUtils.speed(totalSpeed),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MdmEmerald
+                                )
+                            }
+                        }
+                    }
+                    if (tasks.isNotEmpty()) {
+                        Box {
+                            IconButton(onClick = { showBatchMenu = true }) {
+                                Icon(Icons.Rounded.MoreVert, contentDescription = "Batch actions")
+                            }
+                            DropdownMenu(
+                                expanded = showBatchMenu,
+                                onDismissRequest = { showBatchMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Pause All") },
+                                    leadingIcon = { Icon(Icons.Rounded.Pause, contentDescription = null) },
+                                    enabled = tasks.any { it.isActive },
+                                    onClick = {
+                                        showBatchMenu = false
+                                        DownloadRepository.pauseAll()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Resume All") },
+                                    leadingIcon = { Icon(Icons.Rounded.PlayArrow, contentDescription = null) },
+                                    enabled = tasks.any { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED },
+                                    onClick = {
+                                        showBatchMenu = false
+                                        DownloadRepository.resumeAll()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Clear Completed") },
+                                    leadingIcon = { Icon(Icons.Rounded.DeleteSweep, contentDescription = null) },
+                                    enabled = tasks.any { it.status == DownloadStatus.DONE },
+                                    onClick = {
+                                        showBatchMenu = false
+                                        val cleared = DownloadRepository.clearCompleted()
+                                        Toast.makeText(context, "Cleared $cleared completed item(s)", Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                            }
                         }
                     }
                 }

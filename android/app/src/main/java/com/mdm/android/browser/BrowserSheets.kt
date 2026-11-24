@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,11 +29,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -47,12 +52,17 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -493,6 +503,9 @@ fun BookmarksHistorySheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var query by remember { mutableStateOf("") }
+    val q = query.trim()
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -530,12 +543,39 @@ fun BookmarksHistorySheet(
                 }
             }
 
+            if ((!showHistoryInitially && bookmarks.size > 2) || (showHistoryInitially && history.size > 2)) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text(if (showHistoryInitially) "Search history..." else "Search bookmarks...") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = if (query.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    } else null,
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
             Spacer(Modifier.height(10.dp))
 
             if (!showHistoryInitially) {
-                if (bookmarks.isEmpty()) {
+                val filtered = if (q.isEmpty()) bookmarks else bookmarks.filter {
+                    it.title.contains(q, true) || it.url.contains(q, true)
+                }
+                if (filtered.isEmpty()) {
                     Text(
-                        text = "No saved bookmarks yet. Open any site and tap the menu -> Bookmark to save it here.",
+                        text = if (bookmarks.isEmpty()) {
+                            "No saved bookmarks yet. Open any site and tap the menu -> Bookmark to save it here."
+                        } else {
+                            "No bookmarks match \"$q\"."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 20.dp)
@@ -546,7 +586,7 @@ fun BookmarksHistorySheet(
                         contentPadding = PaddingValues(bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(bookmarks, key = { it.url }) { bm ->
+                        itemsIndexed(filtered, key = { idx, bm -> "${idx}_${bm.url}" }) { _, bm ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -572,9 +612,16 @@ fun BookmarksHistorySheet(
                     }
                 }
             } else {
-                if (history.isEmpty()) {
+                val filtered = if (q.isEmpty()) history else history.filter {
+                    it.title.contains(q, true) || it.url.contains(q, true)
+                }
+                if (filtered.isEmpty()) {
                     Text(
-                        text = "History is empty. Incognito tabs are never recorded here.",
+                        text = if (history.isEmpty()) {
+                            "History is empty. Incognito tabs are never recorded here."
+                        } else {
+                            "No history entries match \"$q\"."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 20.dp)
@@ -585,7 +632,7 @@ fun BookmarksHistorySheet(
                         contentPadding = PaddingValues(bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(history, key = { "${it.url}_${it.visitedAt}" }) { item ->
+                        itemsIndexed(filtered, key = { idx, item -> "${idx}_${item.url}_${item.visitedAt}" }) { _, item ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -610,6 +657,107 @@ fun BookmarksHistorySheet(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+data class LongPressTarget(
+    val url: String,
+    val isImage: Boolean
+)
+
+/**
+ * Mobile browser long-press context menu for links and images:
+ * Download with Bailoader, Open in New Tab, Open in Incognito Tab, or Copy URL.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LinkLongPressSheet(
+    target: LongPressTarget,
+    onDownloadWithBailoader: (String, Boolean) -> Unit,
+    onOpenNewTab: (String, Boolean) -> Unit,
+    onCopyUrl: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = if (target.isImage) "Image Options" else "Link Options",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = target.url,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+            Button(
+                onClick = {
+                    onDismiss()
+                    onDownloadWithBailoader(target.url, target.isImage)
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (target.isImage) "Download Image with Bailoader" else "Download with Bailoader")
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenNewTab(target.url, false)
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("New Tab")
+                }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenNewTab(target.url, true)
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.VisibilityOff, contentDescription = null, tint = IncognitoPurple, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Incognito", color = IncognitoPurple)
+                }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    onDismiss()
+                    onCopyUrl(target.url)
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (target.isImage) "Copy Image Address" else "Copy Link Address")
             }
         }
     }

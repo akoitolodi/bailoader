@@ -398,6 +398,52 @@ class MdmUnitTests {
         assertFalse(adsOnlyJs.contains("onetrust-banner-sdk"))
     }
 
+    @Test
+    fun snifferStrictlyRejectsVideoAdsAndAllowsRealVideos() {
+        val adVideoUrls = listOf(
+            "https://gcdn.2mdn.net/videoplayback/id/12345/creative.mp4",
+            "https://s0.2mdn.net/ads/video/preroll.m3u8",
+            "https://v.fwmrm.net/ad/g/1/vast_creative.mp4",
+            "https://cdn.exoclick.com/media/12345.mp4",
+            "https://v16-ad.tiktokcdn.com/obj/tos-ad/promo.mp4",
+            "https://cdn.site.com/videos/preroll/spot_15s.mp4",
+            "https://cdn.site.com/stream/midroll_ad.m3u8?token=1",
+            "https://cdn.site.com/ads/banner.mp4",
+            "https://cdn.site.com/vast/creative.mp4"
+        )
+        for (adUrl in adVideoUrls) {
+            assertTrue("Expected ad URL to be flagged: $adUrl", VideoSniffer.isAdRequest(adUrl))
+            assertNull(
+                "Ad URL must NEVER enter detected media: $adUrl",
+                VideoSniffer.classifyNetworkRequest(adUrl, "https://site.com/watch", "Movie", emptyMap(), "UA")
+            )
+        }
+
+        // Legitimate videos containing substrings like "download", "upload", "shadow", "header", "broadcast" MUST NOT be falsely rejected!
+        val realVideoUrls = listOf(
+            "https://cdn.example.com/uploads/download_movie_1080p.mp4",
+            "https://media.example.com/broadcast/shadow_episode_01/master.m3u8",
+            "https://videos.example.com/headers/trailer_hd.webm"
+        )
+        for (realUrl in realVideoUrls) {
+            assertFalse("Legitimate video falsely flagged as ad: $realUrl", VideoSniffer.isAdRequest(realUrl))
+            assertNotNull(
+                "Legitimate video must be detected: $realUrl",
+                VideoSniffer.classifyNetworkRequest(realUrl, "https://example.com/watch", "Movie", emptyMap(), "UA")
+            )
+        }
+
+        // Search engine URL templates
+        assertEquals(
+            "https://search.brave.com/search?q=bailoader+apk",
+            com.mdm.android.browser.SearchEngine.BRAVE.buildQueryUrl("bailoader apk")
+        )
+        assertEquals(
+            "https://duckduckgo.com/?q=hello+world",
+            com.mdm.android.browser.SearchEngine.DUCKDUCKGO.buildQueryUrl("hello world")
+        )
+    }
+
     private fun setField(target: Any, name: String, value: Any?) {
         val f = target.javaClass.getDeclaredField(name)
         f.isAccessible = true

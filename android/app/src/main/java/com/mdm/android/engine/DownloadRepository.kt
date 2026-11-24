@@ -194,6 +194,24 @@ object DownloadRepository {
         saveHistory()
     }
 
+    fun pauseAll() {
+        _tasks.value.filter { it.isActive }.forEach { pauseTask(it.id) }
+    }
+
+    fun resumeAll() {
+        _tasks.value.filter { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED }
+            .forEach { resumeTask(it.id) }
+    }
+
+    fun clearCompleted(): Int {
+        val count = _tasks.value.count { it.status == DownloadStatus.DONE }
+        if (count > 0) {
+            _tasks.update { list -> list.filterNot { it.status == DownloadStatus.DONE } }
+            saveHistory()
+        }
+        return count
+    }
+
     private fun startNativeDirect(task: DownloadTaskItem) {
         scope.launch {
             if (!NativeEngine.isLoaded) {

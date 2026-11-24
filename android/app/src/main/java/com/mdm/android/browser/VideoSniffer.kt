@@ -13,12 +13,9 @@ import java.net.URLDecoder
  */
 object VideoSniffer {
 
-    private val AD_HOST_FRAGMENTS = setOf(
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
-        "adservice.google.", "ads.youtube.com", "pagead2.googlesyndication.com",
-        "adnxs.com", "taboola.com", "outbrain.com", "popads.net", "exoclick.com",
-        "juicyads.com", "propellerads.com", "amazon-adsystem.com", "facebook.net",
-        "scorecardresearch.com", "criteo.com", "rubiconproject.com", "pubmatic.com"
+    private val AD_VIDEO_URL_REGEX = Regex(
+        pattern = "(?:^|[/._?&=-])(vast|vpaid|preroll|pre-roll|pre_roll|midroll|mid-roll|mid_roll|postroll|post-roll|post_roll|adpod|ad_pod|adbreak|ad_break|adunit|adslot|adtag|ad_tag|admedia|advideo|adstream|ad_video|video_ad|videoad|outstream|instream_ad|bumper_ad|banner_video|promo_ad|advert|advertisement|commercial|sponsored|pubads|gampad|pagead|imasdk|fwmrm|adserver|adservice|adsystem|adclick|doubleclick|googlesyndication|2mdn)(?:[/._?&=-]|$)|/creatives?/|/ads?/|/ad-|/ads-|[_-]ad\\.(mp4|webm|m3u8|mpd)|/ads?\\.(mp4|webm|m3u8|mpd)|[?&](adformat|oad|ad_type|ad_id)=|[?&]ctier=l",
+        option = RegexOption.IGNORE_CASE
     )
 
     private val IGNORED_SEGMENT_EXTS = listOf(
@@ -44,14 +41,19 @@ object VideoSniffer {
         return a.substringBefore('#') == b.substringBefore('#')
     }
 
+    /**
+     * Returns true if [url] belongs to an ad server, video-ad CDN (DoubleClick/2mdn/IMA/VAST/
+     * FreeWheel/ExoClick/etc.), or matches ad-creative path/query heuristics. Always enforced
+     * during sniffing so ads never show up in Bailoader's download panel.
+     */
     fun isAdRequest(url: String): Boolean {
-        val host = parseUri(url)?.host?.lowercase() ?: return false
-        return AD_HOST_FRAGMENTS.any { host == it || host.endsWith(".$it") || host.contains(it) }
+        if (BailoaderShields.matchAdOrTrackerHost(url) != null) return true
+        return AD_VIDEO_URL_REGEX.containsMatchIn(url)
     }
 
     /**
      * Evaluates a WebView sub-resource URL and returns a [SniffedMedia] if it represents
-     * a downloadable video/audio manifest or media file.
+     * a real downloadable video/audio manifest or media file (strictly excluding ads).
      */
     fun classifyNetworkRequest(
         requestUrl: String,
@@ -63,6 +65,9 @@ object VideoSniffer {
         if (!requestUrl.startsWith("http://", true) && !requestUrl.startsWith("https://", true)) {
             return null
         }
+        // Strictly reject video ads, VAST/VPAID creatives, pre-rolls, and ad CDNs
+        if (isAdRequest(requestUrl)) return null
+
         val lower = requestUrl.lowercase()
         val path = parseUri(requestUrl)?.path?.lowercase().orEmpty()
 
@@ -221,6 +226,49 @@ object VideoSniffer {
           if (window.__mdmAndroidSniffer) return;
           window.__mdmAndroidSniffer = true;
 
+          var AD_URL_RE = /(doubleclick|googlesyndication|googleadservices|2mdn\.net|imasdk|fwmrm|stickyadstv|innovid|springserve|spotx|teads\.tv|vidazoo|vdo\.ai|exoclick|tsyndicate|trafficjunky|popads|propellerads|adsterra|taboola|outbrain|mgid|\/ads?\/|\/preroll|\/midroll|\/postroll|\/vast|\/vpaid|\/gampad|\/pagead|[_-]ad\.(mp4|webm|m3u8)|adformat=|ctier=l)/i;
+          var AD_TOKEN_RE = /(^|[-_\s])(ad|ads|advert|advertisement|preroll|midroll|postroll|ima|vast|vpaid|outstream|sponsor|sponsored|taboola|outbrain|mgid|exoclick)([-_\s]|$)/i;
+
+          function isAdUrl(u) {
+            return typeof u === 'string' && AD_URL_RE.test(u);
+          }
+
+          function isAdVideoElement(el) {
+            try {
+              if (!el) return false;
+              var src = el.currentSrc || el.src || '';
+              if (src && isAdUrl(src)) return true;
+
+              // Check known player ad states & ad containers up the DOM tree
+              var cur = el;
+              for (var d = 0; cur && d < 8; d++) {
+                if (cur.matches && cur.matches('.ad-showing, .ad-interrupting, .ytp-ad-module, .ytp-ad-player-overlay, .ima-ad-container, .vjs-ad-playing, .vjs-ad-loading, .jw-flag-ads, .jw-ad, .plyr--ad, .ad-container, .ad-wrapper, .ad-overlay, .ad-slot, .video-ad, .outstream, [data-ad], [data-ad-slot], [aria-label*="advertisement" i], [title*="advertisement" i]')) {
+                  return true;
+                }
+                var idStr = typeof cur.id === 'string' ? cur.id : '';
+                var clsStr = typeof cur.className === 'string' ? cur.className : '';
+                if ((idStr && AD_TOKEN_RE.test(idStr)) || (clsStr && AD_TOKEN_RE.test(clsStr))) {
+                  return true;
+                }
+                cur = cur.parentElement;
+              }
+
+              // Skip tiny invisible / sidebar banner ad videos
+              if (el.tagName === 'VIDEO' && el.getBoundingClientRect) {
+                var r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0 && (r.width < 120 || r.height < 90)) {
+                  return true;
+                }
+              }
+
+              // Skip ultra-short muted autoplay ad bumpers/loops (<10s)
+              if (el.tagName === 'VIDEO' && el.muted && el.autoplay && el.duration > 0 && isFinite(el.duration) && el.duration < 10) {
+                return true;
+              }
+            } catch (e) {}
+            return false;
+          }
+
           function findNearestVideoPermalink(el) {
             try {
               var cur = el;
@@ -241,6 +289,7 @@ object VideoSniffer {
           function reportMedia(url, kind, el) {
             try {
               if (!url || typeof url !== 'string') return;
+              if (el && isAdVideoElement(el)) return;
               if (url.startsWith('blob:') || url.startsWith('data:')) {
                 if (window.MdmSniffer && window.MdmSniffer.onVideoPlaying) {
                   var target = el ? findNearestVideoPermalink(el) : location.href;
@@ -249,6 +298,7 @@ object VideoSniffer {
                 return;
               }
               var abs = new URL(url, location.href).href;
+              if (isAdUrl(abs)) return;
               if (window.MdmSniffer && window.MdmSniffer.onMediaUrl) {
                 window.MdmSniffer.onMediaUrl(abs, kind || 'media', location.href, document.title || '');
               }
@@ -256,7 +306,7 @@ object VideoSniffer {
           }
 
           function scanElement(el) {
-            if (!el) return;
+            if (!el || isAdVideoElement(el)) return;
             var src = el.currentSrc || el.src;
             if (src) reportMedia(src, el.tagName === 'AUDIO' ? 'audio' : 'video', el);
             var sources = el.querySelectorAll ? el.querySelectorAll('source[src]') : [];
@@ -270,6 +320,7 @@ object VideoSniffer {
             el.__mdmHooked = true;
             ['play', 'playing', 'loadedmetadata', 'loadeddata'].forEach(function(ev) {
               el.addEventListener(ev, function() {
+                if (isAdVideoElement(el)) return;
                 scanElement(el);
                 if (window.MdmSniffer && window.MdmSniffer.onVideoPlaying) {
                   var target = findNearestVideoPermalink(el);
@@ -285,13 +336,13 @@ object VideoSniffer {
             for (var i = 0; i < els.length; i++) attachMediaListeners(els[i]);
           }
 
-          // Hook fetch() for dynamically loaded .m3u8 / .mpd / .mp4 streams
+          // Hook fetch() for dynamically loaded .m3u8 / .mpd / .mp4 streams (skipping ads)
           if (window.fetch) {
             var origFetch = window.fetch;
             window.fetch = function(input) {
               try {
                 var u = typeof input === 'string' ? input : (input && input.url);
-                if (u && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(u)) {
+                if (u && !isAdUrl(u) && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(u)) {
                   reportMedia(u, 'fetch', null);
                 }
               } catch (e) {}
@@ -299,12 +350,12 @@ object VideoSniffer {
             };
           }
 
-          // Hook XMLHttpRequest.open() for HLS.js / Shaka / Dash.js players
+          // Hook XMLHttpRequest.open() for HLS.js / Shaka / Dash.js players (skipping ads)
           if (window.XMLHttpRequest) {
             var origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
               try {
-                if (typeof url === 'string' && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(url)) {
+                if (typeof url === 'string' && !isAdUrl(url) && /\.(m3u8|mpd|mp4|webm|m4a|mp3)(\?|$)/i.test(url)) {
                   reportMedia(url, 'xhr', null);
                 }
               } catch (e) {}

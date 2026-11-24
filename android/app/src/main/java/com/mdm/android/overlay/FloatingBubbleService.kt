@@ -115,10 +115,13 @@ class FloatingBubbleService : Service() {
         }
 
         val icon = ImageView(this).apply {
-            setImageResource(android.R.drawable.stat_sys_download)
-            setColorFilter(Color.WHITE)
-            val pad = (14 * density).toInt()
+            setImageResource(R.drawable.ic_bailoader_logo)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            val pad = (4 * density).toInt()
             setPadding(pad, pad, pad, pad)
+            clipToOutline = true
+            outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL }
         }
         container.addView(
             icon,
@@ -383,12 +386,11 @@ class FloatingBubbleService : Service() {
         fun start(context: Context) {
             if (!Settings.canDrawOverlays(context)) return
             val i = Intent(context, FloatingBubbleService::class.java)
-            context.startForegroundService(i)
+            runCatching { context.startForegroundService(i) }
         }
 
         fun stop(context: Context) {
-            val i = Intent(context, FloatingBubbleService::class.java).apply { action = ACTION_STOP }
-            context.startService(i)
+            runCatching { context.stopService(Intent(context, FloatingBubbleService::class.java)) }
         }
     }
 }
