@@ -8,8 +8,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.mdm.android.MainActivity
 import com.mdm.android.R
@@ -26,12 +28,15 @@ import kotlinx.coroutines.launch
 
 /**
  * Keeps multi-connection Rust downloads and FFmpeg muxing alive in the background with
- * a live speed & progress notification (Android 14+ `dataSync` foreground service).
+ * a live speed & progress notification (Android 14+ `dataSync` foreground service),
+ * plus CPU WakeLock + high-performance WifiLock so screen-off Doze never freezes transfers.
  */
 class DownloadForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var monitorJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -40,11 +45,48 @@ class DownloadForegroundService : Service() {
         ensureChannels(this)
     }
 
+    private fun acquireLocks() {
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Bailoader::DownloadWakeLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(6L * 60L * 60L * 1000L) // 6h safety cap
+            }
+        }
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "Bailoader::DownloadWifiLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_PAUSE_ALL) {
             DownloadRepository.tasks.value
                 .filter { it.isActive }
                 .forEach { DownloadRepository.pauseTask(it.id) }
+            releaseLocks()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -60,6 +102,7 @@ class DownloadForegroundService : Service() {
             startForeground(NOTIFICATION_ID_PROGRESS, notif.build())
         }
 
+        acquireLocks()
         startMonitoring()
         return START_STICKY
     }
@@ -74,12 +117,14 @@ class DownloadForegroundService : Service() {
                 if (active.isEmpty()) {
                     idleTicks++
                     if (idleTicks >= 3) {
+                        releaseLocks()
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                         break
                     }
                 } else {
                     idleTicks = 0
+                    acquireLocks()
                     val primary = active.first()
                     val totalSpeed = active.sumOf { it.speedBytesPerSec }
                     val title = if (active.size == 1) {
@@ -149,6 +194,7 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        releaseLocks()
         scope.cancel()
         super.onDestroy()
     }

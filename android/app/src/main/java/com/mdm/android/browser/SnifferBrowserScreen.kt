@@ -295,15 +295,25 @@ fun SnifferBrowserScreen(
         if (tab.detectedMedia.size > 25) {
             tab.detectedMedia.removeAt(tab.detectedMedia.lastIndex)
         }
+        // Silently pre-warm quality resolutions for the top detected media of the active tab
+        // so tapping "Download Video" opens the Download panel instantly!
+        if (tab.id == BrowserSession.activeTabId && tab.detectedMedia.firstOrNull()?.url == media.url) {
+            VideoResolver.prefetchSniffed(context, media)
+        }
     }
 
-    fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean = false) {
+    fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean = false, bypassCache: Boolean = false) {
         pickerTarget = media
         pickerLoading = true
         pickerResolved = null
         pickerError = null
         scope.launch {
-            val res = VideoResolver.resolveSniffed(context, media, forceYtdlp = forceYtdlp)
+            val res = VideoResolver.resolveSniffed(
+                context,
+                media,
+                forceYtdlp = forceYtdlp,
+                bypassCache = bypassCache
+            )
             pickerLoading = false
             res.onSuccess { pickerResolved = it }
                 .onFailure { pickerError = VideoResolver.formatUserError(it.message) }
@@ -702,7 +712,7 @@ fun SnifferBrowserScreen(
             }
 
             // Catch ANY downloadable file click (ZIP, APK, PDF, RAR, 7Z, ISO, MP4, MP3, etc.) straight into Bailoader!
-            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
                 val headers = VideoSniffer.buildHeaders(url, tab.vUrl, emptyMap(), userAgent)
                 val guessedName = runCatching {
                     URLUtil.guessFileName(url, contentDisposition, mimetype)
@@ -720,7 +730,8 @@ fun SnifferBrowserScreen(
                     pageTitle = guessedName.ifBlank { tab.vTitle },
                     mimeType = mimetype ?: "application/octet-stream",
                     kind = kind,
-                    headers = headers
+                    headers = headers,
+                    contentLength = contentLength.takeIf { it > 0L }
                 )
                 BrowserSession.callbacks?.openQualityPicker(direct)
             }
@@ -765,11 +776,15 @@ fun SnifferBrowserScreen(
     SideEffect {
         BrowserSession.shieldConfig = shieldConfig
         BrowserSession.autoPopup = settings.autoPopupOnVideoPlay
+        val readAddressFocused = { isAddressFocused }
+        val dispatchOpenPicker: (SniffedMedia, Boolean) -> Unit = { m, force ->
+            openQualityPicker(m, forceYtdlp = force, bypassCache = false)
+        }
         BrowserSession.callbacks = object : BrowserUiCallbacks {
-            override val isAddressFocused: Boolean get() = isAddressFocused
+            override val isAddressFocused: Boolean get() = readAddressFocused()
             override val isPickerOpen: Boolean get() = pickerTarget != null
             override fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean) {
-                openQualityPicker(media, forceYtdlp)
+                dispatchOpenPicker(media, forceYtdlp)
             }
             override fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?) {
                 fullscreenView = view
@@ -1714,9 +1729,9 @@ fun SnifferBrowserScreen(
             errorMessage = pickerError,
             defaultConnections = settings.defaultConnections,
             onDismiss = { pickerTarget = null },
-            onRetry = { openQualityPicker(target, forceYtdlp = false) },
+            onRetry = { openQualityPicker(target, forceYtdlp = false, bypassCache = true) },
             onDeepLookup = if (target.kind == SniffedKind.DIRECT_FILE) null else {
-                { openQualityPicker(target, forceYtdlp = true) }
+                { openQualityPicker(target, forceYtdlp = true, bypassCache = true) }
             },
             onStartDownload = { choice, customFileName, conns ->
                 DownloadRepository.enqueueChoice(

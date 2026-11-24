@@ -19,12 +19,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.Button
@@ -33,6 +35,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -41,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -397,28 +401,72 @@ fun SettingsScreen() {
             shape = RoundedCornerShape(14.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Default Parallel Connections: ${settings.defaultConnections}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
+            var sliderConns by remember(settings.defaultConnections) {
+                mutableFloatStateOf(settings.defaultConnections.coerceIn(1, 32).toFloat())
+            }
+            val currentConns = sliderConns.roundToInt().coerceIn(1, 32)
+            fun commitConnections(n: Int) {
+                val clamped = n.coerceIn(1, 32)
+                sliderConns = clamped.toFloat()
+                DownloadRepository.updateSettings { it.copy(defaultConnections = clamped) }
+            }
+
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Parallel Connections: $currentConns",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { commitConnections(currentConns - 1) },
+                            enabled = currentConns > 1,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Rounded.Remove, contentDescription = "Decrease connections")
+                        }
+                        IconButton(
+                            onClick = { commitConnections(currentConns + 1) },
+                            enabled = currentConns < 32,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Increase connections")
+                        }
+                    }
                 }
                 Text(
-                    text = "Bailoader splits every file (ZIP, APK, video, ISO, etc.) across simultaneous HTTP connections for maximum speed.",
+                    text = "Bailoader splits every file (ZIP, APK, video, ISO, HLS) across simultaneous connections for maximum speed.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(4, 8, 16, 24, 32).forEach { preset ->
+                        FilterChip(
+                            selected = currentConns == preset,
+                            onClick = { commitConnections(preset) },
+                            label = { Text("$preset") }
+                        )
+                    }
+                }
                 Slider(
-                    value = settings.defaultConnections.toFloat(),
-                    onValueChange = { v ->
-                        DownloadRepository.updateSettings { it.copy(defaultConnections = v.roundToInt()) }
-                    },
-                    valueRange = 1f..32f,
-                    steps = 30
+                    value = sliderConns,
+                    onValueChange = { sliderConns = it },
+                    onValueChangeFinished = { commitConnections(sliderConns.roundToInt()) },
+                    valueRange = 1f..32f
                 )
             }
         }

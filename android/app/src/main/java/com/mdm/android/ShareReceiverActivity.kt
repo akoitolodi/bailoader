@@ -81,7 +81,7 @@ class ShareReceiverActivity : ComponentActivity() {
                     var resolved by remember(sharedUrl) { mutableStateOf<ResolvedMedia?>(null) }
                     var error by remember(sharedUrl) { mutableStateOf<String?>(null) }
 
-                    fun runLookup(targetUrl: String, forceYtdlp: Boolean = false) {
+                    fun runLookup(targetUrl: String, forceYtdlp: Boolean = false, bypassCache: Boolean = false) {
                         loading = true
                         resolved = null
                         error = null
@@ -89,7 +89,11 @@ class ShareReceiverActivity : ComponentActivity() {
                             val res = if (forceYtdlp) {
                                 VideoResolver.resolveWithYtdlp(targetUrl, context = this@ShareReceiverActivity)
                             } else {
-                                VideoResolver.resolveAnyUrl(this@ShareReceiverActivity, targetUrl)
+                                VideoResolver.resolveAnyUrl(
+                                    this@ShareReceiverActivity,
+                                    targetUrl,
+                                    bypassCache = bypassCache
+                                )
                             }
                             loading = false
                             res.onSuccess { resolved = it }
@@ -108,8 +112,8 @@ class ShareReceiverActivity : ComponentActivity() {
                         errorMessage = error,
                         defaultConnections = settings.defaultConnections,
                         onDismiss = { finish() },
-                        onRetry = { runLookup(sharedUrl, forceYtdlp = false) },
-                        onDeepLookup = { runLookup(sharedUrl, forceYtdlp = true) },
+                        onRetry = { runLookup(sharedUrl, forceYtdlp = false, bypassCache = true) },
+                        onDeepLookup = { runLookup(sharedUrl, forceYtdlp = true, bypassCache = true) },
                         onStartDownload = { choice, customFileName, conns ->
                             DownloadRepository.enqueueChoice(
                                 title = resolved?.title ?: customFileName,

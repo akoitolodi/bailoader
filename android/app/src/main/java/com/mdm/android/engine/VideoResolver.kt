@@ -5,18 +5,34 @@ import android.util.Log
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.mapper.VideoFormat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Resolves any URL (sniffed HLS stream, direct video/file link, or YouTube/TikTok/Instagram
  * web page) into a clean list of selectable resolutions and audio tracks.
+ *
+ * Includes a 10-minute result cache + in-flight deduplication + speculative background prefetch
+ * so opening the Download panel on detected browser videos is instant (0ms).
  */
 object VideoResolver {
     private const val TAG = "VideoResolver"
+    private const val CACHE_TTL_MS = 10L * 60L * 1000L
+    private const val MAX_CACHE_ENTRIES = 32
+
+    private data class CachedEntry(val media: ResolvedMedia, val savedAtMs: Long)
+
+    private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cache = ConcurrentHashMap<String, CachedEntry>()
+    private val inFlight = ConcurrentHashMap<String, Deferred<Result<ResolvedMedia>>>()
 
     private val KNOWN_VIDEO_PAGE_HOSTS = listOf(
         "youtube.com", "youtu.be", "music.youtube.com",
@@ -35,6 +51,11 @@ object VideoResolver {
         "mp4", "mkv", "webm", "mov", "m4v", "avi",
         "mp3", "m4a", "opus", "flac", "wav", "ogg"
     )
+
+    private fun isYoutubeHost(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+        return host == "youtu.be" || host == "youtube.com" || host.endsWith(".youtube.com")
+    }
 
     fun isKnownVideoPage(url: String): Boolean {
         val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
@@ -61,35 +82,122 @@ object VideoResolver {
         return lower.contains(".mpd") || mime.contains("dash+xml")
     }
 
+    private fun cacheKey(url: String, forceYtdlp: Boolean): String =
+        "${if (forceYtdlp) "yt:" else ""}$url"
+
+    private fun getCached(key: String): ResolvedMedia? {
+        val entry = cache[key] ?: return null
+        if (System.currentTimeMillis() - entry.savedAtMs > CACHE_TTL_MS) {
+            cache.remove(key)
+            return null
+        }
+        return entry.media
+    }
+
+    private fun putCached(key: String, media: ResolvedMedia) {
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            val oldest = cache.entries.minByOrNull { it.value.savedAtMs }?.key
+            if (oldest != null) cache.remove(oldest)
+        }
+        cache[key] = CachedEntry(media, System.currentTimeMillis())
+    }
+
+    /**
+     * Silently warms the resolution cache in the background while the user is browsing/watching,
+     * so tapping the green "Download Video" button opens the quality sheet in 0ms!
+     */
+    fun prefetchSniffed(context: Context, sniffed: SniffedMedia) {
+        if (sniffed.kind == SniffedKind.DIRECT_FILE) return
+        val targetUrl = if (sniffed.kind == SniffedKind.VIDEO_PAGE) sniffed.pageUrl else sniffed.url
+        val key = cacheKey(targetUrl, forceYtdlp = false)
+        if (getCached(key) != null || inFlight.containsKey(key)) return
+        val appCtx = context.applicationContext
+        lateinit var deferred: Deferred<Result<ResolvedMedia>>
+        deferred = prefetchScope.async {
+            try {
+                val res = resolveSniffedUncached(appCtx, sniffed, forceYtdlp = false)
+                res.onSuccess { putCached(key, it) }
+                res
+            } finally {
+                inFlight.remove(key, deferred)
+            }
+        }
+        if (inFlight.putIfAbsent(key, deferred) != null) {
+            deferred.cancel()
+        }
+    }
+
     /**
      * Resolves a sniffed media item from the built-in browser.
-     * Uses fast pure-Rust parsing for HLS/direct streams (milliseconds!) and embedded
-     * yt-dlp for video pages or DASH streams.
+     * Returns immediately from cache/in-flight prefetch when available, otherwise uses fast
+     * pure-Rust parsing for HLS/direct streams or embedded yt-dlp for video pages.
      */
     suspend fun resolveSniffed(
         context: Context,
         sniffed: SniffedMedia,
-        forceYtdlp: Boolean = false
+        forceYtdlp: Boolean = false,
+        bypassCache: Boolean = false
     ): Result<ResolvedMedia> = withContext(Dispatchers.IO) {
+        val targetUrl = if (sniffed.kind == SniffedKind.VIDEO_PAGE) sniffed.pageUrl else sniffed.url
+        val key = cacheKey(targetUrl, forceYtdlp)
+
+        if (bypassCache) {
+            cache.remove(key)
+            inFlight.remove(key)?.cancel()
+        } else {
+            getCached(key)?.let { return@withContext Result.success(it) }
+            inFlight[key]?.let { existing ->
+                val awaited = runCatching { existing.await() }.getOrNull()
+                if (awaited != null && awaited.isSuccess) return@withContext awaited
+            }
+        }
+
+        val appCtx = context.applicationContext
+        lateinit var deferred: Deferred<Result<ResolvedMedia>>
+        deferred = prefetchScope.async {
+            try {
+                val res = resolveSniffedUncached(appCtx, sniffed, forceYtdlp)
+                res.onSuccess { putCached(key, it) }
+                res
+            } finally {
+                inFlight.remove(key, deferred)
+            }
+        }
+        val active = if (bypassCache) {
+            inFlight[key] = deferred
+            deferred
+        } else {
+            inFlight.putIfAbsent(key, deferred) ?: deferred
+        }
+        if (active !== deferred) deferred.cancel()
+        active.await()
+    }
+
+    private suspend fun resolveSniffedUncached(
+        context: Context,
+        sniffed: SniffedMedia,
+        forceYtdlp: Boolean
+    ): Result<ResolvedMedia> {
         if (forceYtdlp || sniffed.kind == SniffedKind.VIDEO_PAGE || sniffed.kind == SniffedKind.DASH) {
             val targetUrl = if (sniffed.kind == SniffedKind.VIDEO_PAGE) sniffed.pageUrl else sniffed.url
-            return@withContext resolveWithYtdlp(targetUrl, sniffed.headers, sniffed.pageTitle, context)
+            return resolveWithYtdlp(targetUrl, sniffed.headers, sniffed.pageTitle, context)
         }
 
         if (sniffed.kind == SniffedKind.HLS || isHlsUrl(sniffed.url, sniffed.mimeType)) {
             val rustHls = resolveHlsFast(sniffed.url, sniffed.headers, sniffed.pageTitle, sniffed.pageUrl)
-            if (rustHls.isSuccess) return@withContext rustHls
+            if (rustHls.isSuccess) return rustHls
             // Fall back to yt-dlp if HLS uses unusual features
-            return@withContext resolveWithYtdlp(sniffed.url, sniffed.headers, sniffed.pageTitle, context)
+            return resolveWithYtdlp(sniffed.url, sniffed.headers, sniffed.pageTitle, context)
         }
 
         // Direct video/audio/any file (ZIP, APK, PDF, ISO, etc.) captured from WebView
-        resolveDirectFile(
-            sniffed.url,
-            sniffed.headers,
-            sniffed.pageTitle,
-            sniffed.pageUrl,
-            isArbitraryFile = sniffed.kind == SniffedKind.DIRECT_FILE
+        return resolveDirectFile(
+            url = sniffed.url,
+            headers = sniffed.headers,
+            hintTitle = sniffed.pageTitle,
+            pageUrl = sniffed.pageUrl,
+            isArbitraryFile = sniffed.kind == SniffedKind.DIRECT_FILE,
+            knownSize = sniffed.contentLength
         )
     }
 
@@ -100,18 +208,36 @@ object VideoResolver {
         context: Context,
         rawUrl: String,
         headers: Map<String, String> = emptyMap(),
-        hintTitle: String? = null
+        hintTitle: String? = null,
+        bypassCache: Boolean = false
     ): Result<ResolvedMedia> = withContext(Dispatchers.IO) {
         val url = extractFirstUrl(rawUrl)
             ?: return@withContext Result.failure(IllegalArgumentException("No valid HTTP/HTTPS URL found"))
 
+        val key = cacheKey(url, forceYtdlp = false)
+        if (bypassCache) {
+            cache.remove(key)
+            inFlight.remove(key)?.cancel()
+        } else {
+            getCached(key)?.let { return@withContext Result.success(it) }
+            inFlight[key]?.let { existing ->
+                val awaited = runCatching { existing.await() }.getOrNull()
+                if (awaited != null && awaited.isSuccess) return@withContext awaited
+            }
+        }
+
         if (isHlsUrl(url)) {
             val fast = resolveHlsFast(url, headers, hintTitle, null)
-            if (fast.isSuccess) return@withContext fast
+            if (fast.isSuccess) {
+                fast.onSuccess { putCached(key, it) }
+                return@withContext fast
+            }
         }
 
         if (!isDirectFileUrl(url) && (isKnownVideoPage(url) || isDashUrl(url))) {
-            return@withContext resolveWithYtdlp(url, headers, hintTitle, context)
+            val yt = resolveWithYtdlp(url, headers, hintTitle, context)
+            yt.onSuccess { putCached(key, it) }
+            return@withContext yt
         }
 
         // Probe first using Bailoader's Rust engine to distinguish direct files (ZIP, APK, PDF, MP4, etc.) vs web pages
@@ -135,21 +261,24 @@ object VideoResolver {
                     streamUrl = probe.finalUrl ?: url,
                     headers = headers
                 )
-                return@withContext Result.success(
-                    ResolvedMedia(
-                        title = fileName,
-                        sourceUrl = probe.finalUrl ?: url,
-                        sourceKindLabel = "Direct File (Bailoader Rust Engine)",
-                        choices = listOf(choice),
-                        canDeepLookupWithYtdlp = false
-                    )
+                val resolved = ResolvedMedia(
+                    title = fileName,
+                    sourceUrl = probe.finalUrl ?: url,
+                    sourceKindLabel = "Direct File (Bailoader Rust Engine)",
+                    choices = listOf(choice),
+                    canDeepLookupWithYtdlp = false
                 )
+                putCached(key, resolved)
+                return@withContext Result.success(resolved)
             }
         }
 
         // Web page: ask embedded yt-dlp to extract video resolutions
         val ytdlp = resolveWithYtdlp(url, headers, hintTitle, context)
-        if (ytdlp.isSuccess) return@withContext ytdlp
+        if (ytdlp.isSuccess) {
+            ytdlp.onSuccess { putCached(key, it) }
+            return@withContext ytdlp
+        }
 
         // Last fallback: ask Rust `page_videos` (og:video / JSON-LD)
         if (NativeEngine.isLoaded) {
@@ -161,10 +290,13 @@ object VideoResolver {
                 val videoUrl = first.optString("url")
                 val title = first.optString("title").ifBlank { hintTitle ?: "video" }
                 if (videoUrl.isNotBlank()) {
-                    if (isHlsUrl(videoUrl)) {
-                        return@withContext resolveHlsFast(videoUrl, headers, title, url)
+                    val fallback = if (isHlsUrl(videoUrl)) {
+                        resolveHlsFast(videoUrl, headers, title, url)
+                    } else {
+                        resolveDirectFile(videoUrl, headers, title, url, isArbitraryFile = false)
                     }
-                    return@withContext resolveDirectFile(videoUrl, headers, title, url, isArbitraryFile = false)
+                    fallback.onSuccess { putCached(key, it) }
+                    return@withContext fallback
                 }
             }
         }
@@ -246,21 +378,25 @@ object VideoResolver {
         }
     }
 
-    private fun resolveDirectFile(
+    internal fun resolveDirectFile(
         url: String,
         headers: Map<String, String>,
         hintTitle: String?,
         pageUrl: String?,
-        isArbitraryFile: Boolean = false
+        isArbitraryFile: Boolean = false,
+        knownSize: Long? = null
     ): Result<ResolvedMedia> {
         var fileName = hintTitle?.takeIf { it.isNotBlank() } ?: if (isArbitraryFile) "download.bin" else "video.mp4"
-        var size: Long? = null
+        var size: Long? = knownSize?.takeIf { it > 0L }
         var finalUrl = url
-        if (NativeEngine.isLoaded) {
+        // Fast-path: if WebView.setDownloadListener already gave us filename + Content-Length,
+        // skip the redundant HTTP HEAD probe so the Download panel opens in 0ms!
+        val needsProbe = size == null || hintTitle.isNullOrBlank()
+        if (needsProbe && NativeEngine.isLoaded) {
             val probe = EngineJson.parseProbe(NativeEngine.probeUrl(url, EngineJson.headersToJson(headers)))
             if (probe.ok) {
                 finalUrl = probe.finalUrl ?: url
-                size = probe.size
+                if (probe.size != null && probe.size > 0L) size = probe.size
                 if (!probe.fileName.isNullOrBlank() && probe.fileName != "videoplayback") {
                     fileName = probe.fileName
                 }
@@ -321,6 +457,8 @@ object VideoResolver {
             val request = YoutubeDLRequest(url).apply {
                 addOption("--no-playlist")
                 addOption("--no-warnings")
+                addOption("--socket-timeout", "10")
+                addOption("--extractor-retries", "1")
                 headers["Referer"]?.let { addOption("--referer", it) }
                 headers["User-Agent"]?.let { addOption("--user-agent", it) }
                 cookieFile?.let { addOption("--cookies", it.absolutePath) }
@@ -432,25 +570,39 @@ object VideoResolver {
                 add("MP4")
             }
 
-            // Can we download a progressive single HTTP stream directly with Rust mdm-engine?
+            // Route non-YouTube progressive MP4 & HLS streams onto the high-speed multi-connection
+            // Rust mdm-engine (with automatic yt-dlp fallback in DownloadRepository if CDN rejects).
+            // YouTube stays on yt-dlp (SABR / POToken / split A+V muxing + 10M chunk anti-throttle).
             val directUrl = best.url
-            val isDirectHttp = !directUrl.isNullOrBlank() &&
-                (directUrl.startsWith("http://", true) || directUrl.startsWith("https://", true)) &&
+            val isHttpUrl = !directUrl.isNullOrBlank() &&
+                (directUrl.startsWith("http://", true) || directUrl.startsWith("https://", true))
+            val isDirectHttp = isHttpUrl &&
                 best.manifestUrl.isNullOrBlank() &&
-                !isHlsUrl(directUrl) &&
+                !isHlsUrl(directUrl!!) &&
                 !isDashUrl(directUrl)
-            val canUseRustDirect = hasAudio && isDirectHttp &&
-                !isKnownVideoPage(pageUrl) // Non-YouTube progressive direct files fly on Rust engine!
+            val isNonYoutube = !isYoutubeHost(pageUrl)
+            val canUseRustDirect = hasAudio && isDirectHttp && isNonYoutube
+            val canUseRustHls = hasAudio && isHttpUrl && isHlsUrl(directUrl!!) && isNonYoutube
 
             val mergedHeaders = buildMap {
                 putAll(headers)
                 best.httpHeaders?.forEach { (k, v) -> put(k, v) }
             }
 
+            val (downloadKind, streamUrl, badge) = when {
+                canUseRustDirect -> Triple(DownloadKind.DIRECT, directUrl!!, "Bailoader Multi-Conn")
+                canUseRustHls -> Triple(DownloadKind.HLS, directUrl!!, "HLS · Rust")
+                else -> Triple(
+                    DownloadKind.YTDLP_DIRECT,
+                    pageUrl,
+                    if (hasAudio) "Direct" else "Video+Audio"
+                )
+            }
+
             result += QualityChoice(
                 id = "yt-${best.formatId ?: height}",
                 label = labelParts.joinToString(" · "),
-                badge = if (canUseRustDirect) "Bailoader Multi-Conn" else if (hasAudio) "Direct" else "Video+Audio",
+                badge = badge,
                 ext = "mp4",
                 height = height,
                 fps = fps,
@@ -458,8 +610,8 @@ object VideoResolver {
                 estimatedBytes = totalBytes,
                 approxSize = approx,
                 isAudioOnly = false,
-                downloadKind = if (canUseRustDirect) DownloadKind.DIRECT else DownloadKind.YTDLP_DIRECT,
-                streamUrl = if (canUseRustDirect) best.url!! else pageUrl,
+                downloadKind = downloadKind,
+                streamUrl = streamUrl,
                 ytdlpFormatSelector = selector,
                 headers = mergedHeaders
             )

@@ -122,6 +122,7 @@ data class SniffedMedia(
     val mimeType: String,
     val kind: SniffedKind,
     val headers: Map<String, String>,
+    val contentLength: Long? = null,
     val detectedAt: Long = System.currentTimeMillis()
 )
 

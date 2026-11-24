@@ -184,7 +184,45 @@ class MdmUnitTests {
         val topTikTok = tiktokChoices.first()
         assertEquals(720, topTikTok.height)
         assertEquals("h264_720p", topTikTok.ytdlpFormatSelector)
-        assertEquals("Direct", topTikTok.badge)
+        assertEquals("Bailoader Multi-Conn", topTikTok.badge)
+        assertEquals(DownloadKind.DIRECT, topTikTok.downloadKind)
+        assertEquals("https://v16.tiktokcdn.com/video.mp4", topTikTok.streamUrl)
+
+        // Case 1b: Non-YouTube HLS stream (e.g. X / Vimeo) routes to high-speed Rust HLS engine with yt-dlp fallback
+        val hlsFormat = VideoFormat().apply {
+            setField(this, "formatId", "hls-1080")
+            setField(this, "ext", "mp4")
+            setField(this, "height", 1080)
+            setField(this, "fps", 30)
+            setField(this, "vcodec", "avc1.640028")
+            setField(this, "acodec", null)
+            setField(this, "tbr", 3200)
+            setField(this, "url", "https://video.twimg.com/ext_tw_video/123/pu/pl/1080x1920.m3u8")
+        }
+        val xChoices = VideoResolver.buildQualityChoicesFromYtdlp(
+            pageUrl = "https://x.com/user/status/1850000000000000000",
+            formats = listOf(hlsFormat),
+            durationSecs = 45.0,
+            headers = emptyMap()
+        )
+        val topX = xChoices.first()
+        assertEquals(DownloadKind.HLS, topX.downloadKind)
+        assertEquals("HLS · Rust", topX.badge)
+        assertEquals("https://video.twimg.com/ext_tw_video/123/pu/pl/1080x1920.m3u8", topX.streamUrl)
+        assertEquals("hls-1080", topX.ytdlpFormatSelector)
+
+        // Case 1c: Direct file with WebView-provided knownSize resolves immediately with exact size
+        val directInstant = VideoResolver.resolveDirectFile(
+            url = "https://files.example.com/archive.zip",
+            headers = emptyMap(),
+            hintTitle = "archive.zip",
+            pageUrl = "https://files.example.com/",
+            isArbitraryFile = true,
+            knownSize = 12_345_678L
+        ).getOrThrow()
+        assertEquals("archive.zip", directInstant.title)
+        assertEquals(12_345_678L, directInstant.choices.first().estimatedBytes)
+        assertEquals(DownloadKind.DIRECT, directInstant.choices.first().downloadKind)
 
         // Case 2: YouTube split 1080p AV1 video-only + Opus audio-only + H.264 compatible fallback
         val av1 = VideoFormat().apply {
@@ -222,6 +260,7 @@ class MdmUnitTests {
             headers = emptyMap()
         )
         assertEquals(1080, ytChoices[0].height)
+        assertEquals(DownloadKind.YTDLP_DIRECT, ytChoices[0].downloadKind)
         assertTrue(ytChoices[0].ytdlpFormatSelector!!.startsWith("399+251"))
         assertEquals(53_000_000L, ytChoices[0].estimatedBytes)
         assertTrue(ytChoices.any { it.label.contains("Most Compatible") && it.codec == "H.264" })

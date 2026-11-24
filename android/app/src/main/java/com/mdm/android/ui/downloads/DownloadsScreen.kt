@@ -95,7 +95,7 @@ fun DownloadsScreen() {
     var pickerResolved by remember { mutableStateOf<ResolvedMedia?>(null) }
     var pickerError by remember { mutableStateOf<String?>(null) }
 
-    fun resolveUrl(raw: String, forceYtdlp: Boolean = false) {
+    fun resolveUrl(raw: String, forceYtdlp: Boolean = false, bypassCache: Boolean = false) {
         activeLookupUrl = raw
         pickerLoading = true
         pickerResolved = null
@@ -104,7 +104,7 @@ fun DownloadsScreen() {
             val res = if (forceYtdlp) {
                 VideoResolver.resolveWithYtdlp(raw, context = context)
             } else {
-                VideoResolver.resolveAnyUrl(context, raw)
+                VideoResolver.resolveAnyUrl(context, raw, bypassCache = bypassCache)
             }
             pickerLoading = false
             res.onSuccess { pickerResolved = it }
@@ -379,8 +379,8 @@ fun DownloadsScreen() {
             errorMessage = pickerError,
             defaultConnections = settings.defaultConnections,
             onDismiss = { activeLookupUrl = null },
-            onRetry = { resolveUrl(lookupUrl, forceYtdlp = false) },
-            onDeepLookup = { resolveUrl(lookupUrl, forceYtdlp = true) },
+            onRetry = { resolveUrl(lookupUrl, forceYtdlp = false, bypassCache = true) },
+            onDeepLookup = { resolveUrl(lookupUrl, forceYtdlp = true, bypassCache = true) },
             onStartDownload = { choice, customFileName, conns ->
                 DownloadRepository.enqueueChoice(
                     title = pickerResolved?.title ?: customFileName,

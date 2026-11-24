@@ -22,7 +22,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 data class AppSettings(
-    val defaultConnections: Int = 8,
+    val defaultConnections: Int = 16,
     val speedLimitKbPerSec: Long = 0L, // 0 = unlimited
     val adBlockEnabled: Boolean = true,
     val autoPopupOnVideoPlay: Boolean = false
@@ -33,7 +33,7 @@ data class AppSettings(
  * - Rust `mdm-engine` multi-connection downloads & pause/resume
  * - Rust `mdm-tools::pieces` parallel HLS downloads + FFmpeg remux to MP4
  * - Embedded `yt-dlp` + FFmpeg downloads for YouTube/TikTok/1000+ sites
- * - Persistent history & Android Foreground Service lifecycle
+ * - Persistent history, stall auto-recovery watchdog & Android Foreground Service lifecycle
  */
 object DownloadRepository {
     private const val TAG = "DownloadRepository"
@@ -43,6 +43,15 @@ object DownloadRepository {
     private const val KEY_SPEED = "speed_limit_kbps"
     private const val KEY_ADBLOCK = "adblock_enabled"
     private const val KEY_AUTOPOPUP = "auto_popup_video"
+
+    private const val STALL_TIMEOUT_MS = 22_000L
+    private const val MAX_STALL_RECOVERIES = 3
+
+    private data class StallTracker(
+        var lastBytes: Long,
+        var lastAdvanceMs: Long,
+        var recoveries: Int = 0
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var appContext: Context
@@ -54,6 +63,8 @@ object DownloadRepository {
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     private val finalizingIds = ConcurrentHashMap.newKeySet<String>()
+    private val stallTrackers = ConcurrentHashMap<String, StallTracker>()
+    private val ytdlpFallbackAttempted = ConcurrentHashMap.newKeySet<String>()
     private var initialized = false
 
     fun init(context: Context) {
@@ -276,7 +287,15 @@ object DownloadRepository {
                     addOption("--no-warnings")
                     addOption("--continue")
                     addOption("--no-mtime")
-                    addOption("--concurrent-fragments", task.maxConnections.coerceIn(1, 16).toString())
+                    addOption("--socket-timeout", "15")
+                    addOption("--retries", "15")
+                    addOption("--fragment-retries", "15")
+                    addOption("--retry-sleep", "1")
+                    addOption("--file-access-retries", "5")
+                    addOption("--buffer-size", "64K")
+                    // Bypass single-stream throttling (YouTube googlevideo & CDN rate caps)
+                    addOption("--http-chunk-size", "10M")
+                    addOption("--concurrent-fragments", task.maxConnections.coerceIn(1, 32).toString())
                     addOption("-o", outTemplate)
 
                     if (extractMp3) {
@@ -301,28 +320,39 @@ object DownloadRepository {
                 }
 
                 updateTask(task.id) {
-                    it.copy(status = DownloadStatus.DOWNLOADING, activeConnections = task.maxConnections.coerceAtMost(8))
+                    it.copy(
+                        status = DownloadStatus.DOWNLOADING,
+                        activeConnections = task.maxConnections.coerceIn(1, 32)
+                    )
                 }
 
+                var sawCompleteStream = false
                 YoutubeDL.getInstance().execute(req, task.id) { progress, _, line ->
                     val isMerging = line.contains("[Merger]", true) ||
                         line.contains("[ExtractAudio]", true) ||
                         line.contains("[Fixup", true)
                     val parsedSpeed = parseYtdlpSpeed(line)
                     val parsedTotal = parseYtdlpSize(line)
-                    val pct = progress.coerceIn(0f, 100f) / 100f
+                    val rawPct = progress.coerceIn(0f, 100f) / 100f
+                    if (rawPct >= 0.999f) sawCompleteStream = true
+                    // When merging split streams (video then audio), avoid jumping back to 0% visually
+                    val displayPct = if (sawCompleteStream && rawPct < 0.99f && !isMerging) {
+                        0.85f + rawPct * 0.14f
+                    } else {
+                        rawPct
+                    }
 
                     updateTask(task.id) { cur ->
                         if (cur.status == DownloadStatus.PAUSED) cur
                         else {
-                            val effectiveTotal = parsedTotal ?: cur.totalBytes
-                            val dlBytes = effectiveTotal?.let { (it * pct).toLong() } ?: cur.downloadedBytes
+                            val effectiveTotal = if (!sawCompleteStream) (parsedTotal ?: cur.totalBytes) else cur.totalBytes
+                            val dlBytes = effectiveTotal?.let { (it * displayPct).toLong() } ?: cur.downloadedBytes
                             cur.copy(
                                 status = if (isMerging) DownloadStatus.MERGING else DownloadStatus.DOWNLOADING,
                                 downloadedBytes = dlBytes,
                                 totalBytes = effectiveTotal,
-                                overrideProgress = pct,
-                                speedBytesPerSec = parsedSpeed ?: cur.speedBytesPerSec
+                                overrideProgress = displayPct,
+                                speedBytesPerSec = if (isMerging) 0L else (parsedSpeed ?: cur.speedBytesPerSec)
                             )
                         }
                     }
@@ -386,6 +416,7 @@ object DownloadRepository {
                 val snapshots = EngineJson.parseSnapshots(NativeEngine.getSnapshotsJson())
                 if (snapshots.isEmpty()) continue
 
+                val nowMs = System.currentTimeMillis()
                 var shouldPersist = false
                 for (snap in snapshots) {
                     val existing = _tasks.value.firstOrNull { it.id == snap.id } ?: continue
@@ -403,11 +434,62 @@ object DownloadRepository {
                         else -> existing.status
                     }
 
+                    // Automatic fallback to yt-dlp if a direct/HLS CDN URL from a video page was rejected (403/410/DRM/AES)
+                    if (mappedState == DownloadStatus.FAILED &&
+                        (existing.kind == DownloadKind.DIRECT || existing.kind == DownloadKind.HLS) &&
+                        !existing.pageUrl.isNullOrBlank() &&
+                        !existing.ytdlpFormatSelector.isNullOrBlank() &&
+                        ytdlpFallbackAttempted.add(existing.id)
+                    ) {
+                        Log.w(TAG, "${existing.kind} Rust download failed for ${existing.id}; falling back to yt-dlp (${existing.pageUrl})")
+                        NativeEngine.removeDownload(existing.id)
+                        stallTrackers.remove(existing.id)
+                        val fallbackTask = existing.copy(
+                            url = existing.pageUrl,
+                            kind = DownloadKind.YTDLP_DIRECT,
+                            status = DownloadStatus.PROBING,
+                            error = null
+                        )
+                        updateTask(existing.id) { fallbackTask }
+                        startYtdlpTask(fallbackTask, fallbackTask.fileName.endsWith(".mp3", true))
+                        shouldPersist = true
+                        continue
+                    }
+
                     if (mappedState == DownloadStatus.DONE) {
+                        stallTrackers.remove(snap.id)
                         if (finalizingIds.add(snap.id)) {
                             finalizeNativeTask(existing, snap)
                         }
                     } else {
+                        // Watchdog: recover stalled native DIRECT downloads after Wi-Fi/5G drops
+                        if (existing.kind == DownloadKind.DIRECT && mappedState == DownloadStatus.DOWNLOADING) {
+                            val tracker = stallTrackers.computeIfAbsent(snap.id) {
+                                StallTracker(snap.downloaded, nowMs)
+                            }
+                            if (snap.downloaded > tracker.lastBytes) {
+                                tracker.lastBytes = snap.downloaded
+                                tracker.lastAdvanceMs = nowMs
+                                tracker.recoveries = 0
+                            } else if (nowMs - tracker.lastAdvanceMs >= STALL_TIMEOUT_MS &&
+                                tracker.recoveries < MAX_STALL_RECOVERIES
+                            ) {
+                                tracker.recoveries += 1
+                                tracker.lastAdvanceMs = nowMs
+                                Log.w(TAG, "Watchdog: download ${snap.id} stalled for ${STALL_TIMEOUT_MS}ms; auto-reconnecting (#${tracker.recoveries})")
+                                scope.launch {
+                                    NativeEngine.pauseDownload(existing.id)
+                                    delay(450)
+                                    val cur = _tasks.value.firstOrNull { it.id == existing.id }
+                                    if (cur != null && cur.status != DownloadStatus.PAUSED && cur.status != DownloadStatus.DONE) {
+                                        resumeTask(cur.id)
+                                    }
+                                }
+                            }
+                        } else if (mappedState == DownloadStatus.PAUSED || mappedState == DownloadStatus.FAILED) {
+                            stallTrackers.remove(snap.id)
+                        }
+
                         val updatedName = snap.file?.let { File(it).name }
                             ?.takeIf { existing.kind == DownloadKind.DIRECT && it.isNotBlank() }
                             ?: existing.fileName
@@ -575,7 +657,7 @@ object DownloadRepository {
     private fun loadSettings() {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _settings.value = AppSettings(
-            defaultConnections = prefs.getInt(KEY_CONNS, 8).coerceIn(1, 32),
+            defaultConnections = prefs.getInt(KEY_CONNS, 16).coerceIn(1, 32),
             speedLimitKbPerSec = prefs.getLong(KEY_SPEED, 0L).coerceAtLeast(0L),
             adBlockEnabled = prefs.getBoolean(KEY_ADBLOCK, true),
             autoPopupOnVideoPlay = prefs.getBoolean(KEY_AUTOPOPUP, false)
@@ -583,37 +665,40 @@ object DownloadRepository {
     }
 
     private fun saveHistory() {
-        runCatching {
-            val arr = JSONArray()
-            for (t in _tasks.value.take(200)) {
-                val o = JSONObject().apply {
-                    put("id", t.id)
-                    put("title", t.title)
-                    put("fileName", t.fileName)
-                    put("url", t.url)
-                    put("audioUrl", t.audioUrl ?: JSONObject.NULL)
-                    put("pageUrl", t.pageUrl ?: JSONObject.NULL)
-                    put("ytdlpFormatSelector", t.ytdlpFormatSelector ?: JSONObject.NULL)
-                    put("headers", JSONObject(t.headers))
-                    put("kind", t.kind.name)
-                    put("status", t.status.name)
-                    put("downloadedBytes", t.downloadedBytes)
-                    put("totalBytes", t.totalBytes ?: JSONObject.NULL)
-                    put("maxConnections", t.maxConnections)
-                    put("stateFilePath", t.stateFilePath ?: JSONObject.NULL)
-                    put("publicUri", t.publicUri ?: JSONObject.NULL)
-                    put("publicPath", t.publicPath ?: JSONObject.NULL)
-                    put("mimeType", t.mimeType)
-                    put("qualityLabel", t.qualityLabel ?: JSONObject.NULL)
-                    put("error", t.error ?: JSONObject.NULL)
-                    put("createdAt", t.createdAt)
+        val snapshot = _tasks.value.take(200)
+        scope.launch {
+            runCatching {
+                val arr = JSONArray()
+                for (t in snapshot) {
+                    val o = JSONObject().apply {
+                        put("id", t.id)
+                        put("title", t.title)
+                        put("fileName", t.fileName)
+                        put("url", t.url)
+                        put("audioUrl", t.audioUrl ?: JSONObject.NULL)
+                        put("pageUrl", t.pageUrl ?: JSONObject.NULL)
+                        put("ytdlpFormatSelector", t.ytdlpFormatSelector ?: JSONObject.NULL)
+                        put("headers", JSONObject(t.headers))
+                        put("kind", t.kind.name)
+                        put("status", t.status.name)
+                        put("downloadedBytes", t.downloadedBytes)
+                        put("totalBytes", t.totalBytes ?: JSONObject.NULL)
+                        put("maxConnections", t.maxConnections)
+                        put("stateFilePath", t.stateFilePath ?: JSONObject.NULL)
+                        put("publicUri", t.publicUri ?: JSONObject.NULL)
+                        put("publicPath", t.publicPath ?: JSONObject.NULL)
+                        put("mimeType", t.mimeType)
+                        put("qualityLabel", t.qualityLabel ?: JSONObject.NULL)
+                        put("error", t.error ?: JSONObject.NULL)
+                        put("createdAt", t.createdAt)
+                    }
+                    arr.put(o)
                 }
-                arr.put(o)
+                appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_HISTORY, arr.toString())
+                    .apply()
             }
-            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_HISTORY, arr.toString())
-                .apply()
         }
     }
 

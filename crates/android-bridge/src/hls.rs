@@ -12,7 +12,8 @@ use serde::Serialize;
 use url::Url;
 
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
-const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(6);
+const VARIANT_INSPECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,8 +62,17 @@ pub async fn fetch_text(
     url: &Url,
     headers: &HeaderMap,
 ) -> Result<(String, Url), String> {
+    fetch_text_timeout(client, url, headers, FETCH_TIMEOUT).await
+}
+
+async fn fetch_text_timeout(
+    client: &reqwest::Client,
+    url: &Url,
+    headers: &HeaderMap,
+    timeout: Duration,
+) -> Result<(String, Url), String> {
     let resp = tokio::time::timeout(
-        FETCH_TIMEOUT,
+        timeout,
         client.get(url.clone()).headers(headers.clone()).send(),
     )
     .await
@@ -73,7 +83,7 @@ pub async fn fetch_text(
         return Err(format!("Server returned HTTP {}", resp.status()));
     }
     let final_url = resp.url().clone();
-    let bytes = tokio::time::timeout(FETCH_TIMEOUT, resp.bytes())
+    let bytes = tokio::time::timeout(timeout, resp.bytes())
         .await
         .map_err(|_| "Timed out reading HLS playlist body".to_string())?
         .map_err(|e| format!("Error reading HLS playlist body: {e}"))?;
@@ -116,7 +126,8 @@ pub async fn probe_hls(
             .variants
             .first()
             .and_then(|v| Url::parse(&v.url).ok())
-            && let Ok((media_text, _)) = fetch_text(&client, &first_url, headers).await
+            && let Ok((media_text, _)) =
+                fetch_text_timeout(&client, &first_url, headers, VARIANT_INSPECT_TIMEOUT).await
         {
             let (dur, live, media_drm) = inspect_media_playlist(&media_text);
             parsed.duration_secs = dur;

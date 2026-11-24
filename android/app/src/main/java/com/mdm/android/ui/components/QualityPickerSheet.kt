@@ -11,16 +11,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -29,6 +28,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Hd
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -136,6 +136,7 @@ fun QualityPickerContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .padding(horizontal = 18.dp)
             .padding(bottom = 18.dp)
@@ -334,14 +335,12 @@ fun QualityPickerContent(
 
         Spacer(Modifier.height(8.dp))
 
-        // Resolution list
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 260.dp),
+        // Resolution list (plain Column inside outer verticalScroll prevents touch conflicts inside ModalBottomSheet)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(filtered, key = { it.id }) { choice ->
+            filtered.forEach { choice ->
                 val isSelected = choice.id == selectedChoiceId
                 ChoiceRow(
                     choice = choice,
@@ -364,7 +363,8 @@ fun QualityPickerContent(
 
         Spacer(Modifier.height(10.dp))
 
-        // Multi-connection slider (IDM-style)
+        // Multi-connection control (IDM-style): +/- steppers + instant preset chips + smooth slider
+        val currentConns = connections.roundToInt().coerceIn(1, 32)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -379,21 +379,46 @@ fun QualityPickerContent(
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    text = "Parallel Connections: ${connections.roundToInt()}",
-                    style = MaterialTheme.typography.labelLarge
+                    text = "Parallel Connections: $currentConns",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
-            Text(
-                text = "Bailoader Engine",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { connections = (currentConns - 1).coerceAtLeast(1).toFloat() },
+                    enabled = currentConns > 1,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(Icons.Rounded.Remove, contentDescription = "Decrease connections")
+                }
+                IconButton(
+                    onClick = { connections = (currentConns + 1).coerceAtMost(32).toFloat() },
+                    enabled = currentConns < 32,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Increase connections")
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(4, 8, 16, 24, 32).forEach { preset ->
+                FilterChip(
+                    selected = currentConns == preset,
+                    onClick = { connections = preset.toFloat() },
+                    label = { Text("$preset") }
+                )
+            }
         }
         Slider(
             value = connections,
             onValueChange = { connections = it },
-            valueRange = 1f..32f,
-            steps = 30
+            valueRange = 1f..32f
         )
 
         Spacer(Modifier.height(8.dp))
@@ -404,7 +429,7 @@ fun QualityPickerContent(
         Button(
             onClick = {
                 if (picked != null) {
-                    onStartDownload(picked, customName, connections.roundToInt())
+                    onStartDownload(picked, customName, currentConns)
                 }
             },
             enabled = picked != null && !resolved.isDrm,

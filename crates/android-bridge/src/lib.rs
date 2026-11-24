@@ -29,7 +29,7 @@ fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(4)
+            .worker_threads(8)
             .thread_name("mdm-engine")
             .build()
             .expect("tokio runtime")
@@ -51,6 +51,7 @@ enum TaskKind {
     },
     Hls {
         shared: Arc<PiecesShared>,
+        audio_shared: Arc<PiecesShared>,
         cancel: CancellationToken,
         limiter: Arc<Limiter>,
         status: Arc<Mutex<HlsTaskStatus>>,
@@ -165,6 +166,11 @@ fn parse_headers(json: &str) -> HeaderMap {
 fn default_options(max_connections: u32, speed_limit: Option<u64>, headers: &HeaderMap) -> Options {
     let mut opts = Options {
         max_connections: max_connections.clamp(1, 32),
+        connect_timeout: Duration::from_secs(10),
+        read_timeout: Duration::from_secs(12),
+        max_retries: 15,
+        retry_delay: Duration::from_millis(500),
+        shed_slow: true,
         speed_limit: speed_limit.filter(|&r| r > 0),
         global: Some(global_limiter()),
         save_interval: Duration::from_secs(2),
@@ -178,6 +184,25 @@ fn default_options(max_connections: u32, speed_limit: Option<u64>, headers: &Hea
         opts.speak_as(ua.to_string());
     }
     opts
+}
+
+fn probe_options(headers: &HeaderMap) -> Options {
+    let mut opts = default_options(4, None, headers);
+    opts.connect_timeout = Duration::from_secs(6);
+    opts.read_timeout = Duration::from_secs(6);
+    opts.max_retries = 1;
+    opts.retry_delay = Duration::from_millis(300);
+    opts
+}
+
+fn apply_host_tuning(opts: &mut Options, url: &Url) {
+    if let Some(host) = url.host_str() {
+        let lower = host.to_ascii_lowercase();
+        if lower.contains("googlevideo.com") {
+            // Bypass YouTube single-stream bandwidth throttling using 10 MB range chunks
+            opts.request_cap = Some(10 * 1024 * 1024);
+        }
+    }
 }
 
 fn state_name(s: State) -> &'static str {
@@ -247,7 +272,7 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_probeUrl(
 ) -> jstring {
     let raw_url = jstr(&mut env, url_str);
     let headers = parse_headers(&jstr(&mut env, headers_json));
-    let opts = default_options(4, None, &headers);
+    let opts = probe_options(&headers);
 
     let dto = match Url::parse(raw_url.trim()) {
         Err(e) => ProbeDto {
@@ -291,7 +316,7 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_parseHlsMaster(
 ) -> jstring {
     let raw_url = jstr(&mut env, url_str);
     let headers = parse_headers(&jstr(&mut env, headers_json));
-    let opts = default_options(4, None, &headers);
+    let opts = probe_options(&headers);
     let result = runtime().block_on(hls::probe_hls(raw_url.trim(), &headers, &opts));
     let json = serde_json::to_string(&result).unwrap_or_default();
     to_jstring(&mut env, &json)
@@ -306,7 +331,7 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_extractPageVideo
 ) -> jstring {
     let raw_url = jstr(&mut env, url_str);
     let headers = parse_headers(&jstr(&mut env, headers_json));
-    let opts = default_options(4, None, &headers);
+    let opts = probe_options(&headers);
 
     let result = match Url::parse(raw_url.trim()) {
         Err(e) => PageVideosResult {
@@ -377,7 +402,8 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startDownload(
         },
         Ok(url) => {
             let (dest, hint) = make_dest(&dest_dir_s, &file_name_s);
-            let opts = default_options(conns, limit, &headers);
+            let mut opts = default_options(conns, limit, &headers);
+            apply_host_tuning(&mut opts, &url);
             let req = Request { url, headers, dest };
             let st_file = state_path(&hint);
             let _guard = runtime().enter();
@@ -443,7 +469,8 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_resumeDownload(
             } else {
                 PathBuf::from(state_file_s.trim())
             };
-            let opts = default_options(conns, limit, &headers);
+            let mut opts = default_options(conns, limit, &headers);
+            apply_host_tuning(&mut opts, &url);
             let req = Request { url, headers, dest };
             let _guard = runtime().enter();
             let dl = Download::resume_or_start(st_path, req, opts, None, 0);
@@ -520,6 +547,7 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startHlsDownload
     };
 
     let shared = Arc::new(PiecesShared::default());
+    let audio_shared = Arc::new(PiecesShared::default());
     let cancel = CancellationToken::new();
     let limiter = Arc::new(Limiter::new(None));
     let status = Arc::new(Mutex::new(HlsTaskStatus {
@@ -538,6 +566,7 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startHlsDownload
             TaskEntry {
                 kind: TaskKind::Hls {
                     shared: shared.clone(),
+                    audio_shared: audio_shared.clone(),
                     cancel: cancel.clone(),
                     limiter: limiter.clone(),
                     status: status.clone(),
@@ -638,7 +667,6 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startHlsDownload
             if let Ok(a_pieces) = pieces::hls(&a_text, &a_final, None, None)
                 && !a_pieces.is_empty()
             {
-                let a_shared = Arc::new(PiecesShared::default());
                 let a_ended = pieces::download(
                     a_pieces,
                     PiecesTarget::Join(audio_path),
@@ -646,7 +674,7 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startHlsDownload
                     opts,
                     limiter,
                     cancel,
-                    a_shared,
+                    audio_shared,
                     no_relist,
                     None,
                 )
@@ -807,13 +835,17 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_getSnapshotsJson
             }
             TaskKind::Hls {
                 shared,
+                audio_shared,
                 status,
                 url,
                 ..
             } => {
                 let st = status.lock().unwrap().clone();
-                let downloaded = shared.downloaded();
-                let total = shared.total(st.total_pieces, st.estimated_total);
+                let video_dl = shared.downloaded();
+                let audio_dl = audio_shared.downloaded();
+                let downloaded = video_dl.saturating_add(audio_dl);
+                let base_total = shared.total(st.total_pieces, st.estimated_total);
+                let total = base_total.map(|t| t.max(downloaded));
                 let segs = total
                     .map(|t| shared.segments(t))
                     .unwrap_or_default()
@@ -824,19 +856,27 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_getSnapshotsJson
                         end: s.end,
                     })
                     .collect();
-                let conns = shared.connections();
-                let active_conns = conns
+                let active_conns = shared
+                    .connections()
                     .iter()
+                    .chain(audio_shared.connections().iter())
                     .filter(|c| matches!(c.status, ConnStatus::Connecting | ConnStatus::Receiving))
                     .count();
                 let elapsed = now.duration_since(entry.last_tick).as_secs_f64();
-                let speed = if elapsed >= 0.25 {
+                let speed = if elapsed >= 0.35 {
                     let delta = downloaded.saturating_sub(entry.last_bytes);
                     let inst = (delta as f64 / elapsed) as u64;
-                    entry.smoothed_speed = inst;
+                    let smoothed = if entry.smoothed_speed > 0 && inst == 0 && elapsed < 2.0 {
+                        entry.smoothed_speed / 2
+                    } else if entry.smoothed_speed > 0 {
+                        (entry.smoothed_speed * 3 + inst * 7) / 10
+                    } else {
+                        inst
+                    };
+                    entry.smoothed_speed = smoothed;
                     entry.last_bytes = downloaded;
                     entry.last_tick = now;
-                    inst
+                    smoothed
                 } else {
                     entry.smoothed_speed
                 };
