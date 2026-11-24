@@ -127,6 +127,7 @@ enum class SniffedKind {
     DASH,
     DIRECT_VIDEO,
     DIRECT_AUDIO,
+    DIRECT_FILE,
     VIDEO_PAGE
 }
 

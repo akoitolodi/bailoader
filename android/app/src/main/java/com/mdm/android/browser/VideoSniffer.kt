@@ -90,6 +90,7 @@ object VideoSniffer {
             SniffedKind.DASH -> "application/dash+xml"
             SniffedKind.DIRECT_VIDEO -> "video/mp4"
             SniffedKind.DIRECT_AUDIO -> "audio/mpeg"
+            SniffedKind.DIRECT_FILE -> "application/octet-stream"
             SniffedKind.VIDEO_PAGE -> "text/html"
         }
 

@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
@@ -49,6 +51,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.mdm.android.MdmApplication
+import com.mdm.android.browser.BrowserStore
+import com.mdm.android.browser.CookieBlockMode
 import com.mdm.android.engine.DownloadRepository
 import com.mdm.android.engine.NativeEngine
 import com.mdm.android.overlay.FloatingBubbleService
@@ -65,6 +69,8 @@ fun SettingsScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by DownloadRepository.settings.collectAsState()
+    val shieldConfig by BrowserStore.shieldConfig.collectAsState()
+    val totalBlocked by BrowserStore.totalBlocked.collectAsState()
     val ytdlpReady by MdmApplication.ytdlpReady.collectAsState()
     val ytdlpAutoUpdating by MdmApplication.ytdlpUpdating.collectAsState()
     val ytdlpVersion by MdmApplication.ytdlpVersion.collectAsState()
@@ -101,7 +107,7 @@ fun SettingsScreen() {
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
-            text = "Settings",
+            text = "Bailoader Settings",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold
         )
@@ -129,9 +135,9 @@ fun SettingsScreen() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Show Floating MDM Bubble", style = MaterialTheme.typography.bodyMedium)
+                        Text("Show Floating Bailoader Bubble", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "Floats over TikTok, YouTube, Facebook & Chrome. Copy a link (or auto-detect in Chrome) and tap the bubble to pick resolution.",
+                            "Floats over TikTok, YouTube, Facebook & Chrome. Copy any file/video link (or auto-detect in Chrome) and tap to download.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -143,7 +149,7 @@ fun SettingsScreen() {
                                 if (!Settings.canDrawOverlays(context)) {
                                     Toast.makeText(
                                         context,
-                                        "Allow 'Display over other apps' for MDM Mobile, then toggle ON again",
+                                        "Allow 'Display over other apps' for Bailoader, then toggle ON again",
                                         Toast.LENGTH_LONG
                                     ).show()
                                     val intent = Intent(
@@ -161,45 +167,141 @@ fun SettingsScreen() {
                     )
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = if (chromeWatcherRunning) MdmEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = if (chromeWatcherRunning) "Chrome Auto-Detect: Active" else "Auto-Detect Videos in Chrome",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (chromeWatcherRunning) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        }
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = if (chromeWatcherRunning) MdmEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
                         Text(
-                            "Optional Accessibility helper (browsers only): turns the floating bubble green automatically on Chrome, Brave, Edge, Firefox & Samsung Internet.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = if (chromeWatcherRunning) "Chrome Auto-Detect: Active" else "Auto-Detect in Chrome & Browsers",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (chromeWatcherRunning) FontWeight.SemiBold else FontWeight.Normal
                         )
                     }
+                    Text(
+                        "Optional Accessibility helper (browsers only): turns the floating bubble green automatically on Chrome, Brave, Edge, Firefox & Samsung Internet for videos, ZIP, APK, and PDF links.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 OutlinedButton(
                     onClick = {
                         Toast.makeText(
                             context,
-                            "Enable 'MDM Browser URL Detector' under Installed Apps",
+                            "Enable 'Bailoader Browser URL Detector' under Installed Apps",
                             Toast.LENGTH_LONG
                         ).show()
                         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                     }
                 ) {
                     Text(if (chromeWatcherRunning) "Manage Chrome Auto-Detect" else "Enable Chrome Auto-Detect")
+                }
+            }
+        }
+
+        // Brave-Style Bailoader Shields Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Shield, contentDescription = null, tint = MdmEmerald)
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Bailoader Shields (Brave-Style)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "$totalBlocked ads & trackers blocked so far",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MdmEmerald
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = shieldConfig.shieldsEnabled,
+                        onCheckedChange = { v -> BrowserStore.updateShields { it.copy(shieldsEnabled = v) } }
+                    )
+                }
+
+                Text(
+                    text = "Cookie Blocking",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CookieBlockMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = shieldConfig.cookieMode == mode,
+                            onClick = { BrowserStore.updateShields { it.copy(cookieMode = mode) } },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+
+                SettingsToggleRow(
+                    title = "Block Ads & Trackers",
+                    subtitle = "Blocks 200+ ad networks, trackers, popunders & crypto-miners",
+                    checked = shieldConfig.blockAdsAndTrackers,
+                    onCheckedChange = { v -> BrowserStore.updateShields { it.copy(blockAdsAndTrackers = v) } }
+                )
+                SettingsToggleRow(
+                    title = "Hide Cookie Banners & Ad Elements",
+                    subtitle = "Cosmetic CSS hiding removes cookie walls & blank ad boxes",
+                    checked = shieldConfig.hideCookieBanners,
+                    onCheckedChange = { v -> BrowserStore.updateShields { it.copy(hideCookieBanners = v) } }
+                )
+                SettingsToggleRow(
+                    title = "Auto-Upgrade HTTP to HTTPS",
+                    subtitle = "Always prefers encrypted HTTPS connections",
+                    checked = shieldConfig.upgradeHttps,
+                    onCheckedChange = { v -> BrowserStore.updateShields { it.copy(upgradeHttps = v) } }
+                )
+                SettingsToggleRow(
+                    title = "Strip Tracking Query Params",
+                    subtitle = "Cleans utm_*, fbclid, gclid, igshid from visited URLs",
+                    checked = shieldConfig.stripTrackingParams,
+                    onCheckedChange = { v -> BrowserStore.updateShields { it.copy(stripTrackingParams = v) } }
+                )
+                SettingsToggleRow(
+                    title = "Auto-open Quality Picker on Play",
+                    subtitle = "Automatically pop up download sheet when a browser video plays",
+                    checked = settings.autoPopupOnVideoPlay,
+                    onCheckedChange = { checked ->
+                        DownloadRepository.updateSettings { it.copy(autoPopupOnVideoPlay = checked) }
+                    }
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        BrowserStore.clearCookiesAndSiteStorage()
+                        BrowserStore.clearHistory()
+                        Toast.makeText(context, "Cleared cookies, site storage & history", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Clear Cookies, Storage & History")
                 }
             }
         }
@@ -212,7 +314,7 @@ fun SettingsScreen() {
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Core Engines",
+                    text = "Core Download Engines",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
@@ -225,7 +327,7 @@ fun SettingsScreen() {
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (NativeEngine.isLoaded) "MDM Rust Engine (mdm-engine) Active" else "Rust Engine Not Loaded",
+                        text = if (NativeEngine.isLoaded) "Bailoader Rust Engine (All Files & HLS) Active" else "Rust Engine Not Loaded",
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
@@ -285,7 +387,7 @@ fun SettingsScreen() {
                     )
                 }
                 Text(
-                    text = "MDM dynamically splits each file across this many simultaneous HTTP connections (IDM default: 8).",
+                    text = "Bailoader splits every file (ZIP, APK, video, ISO, etc.) across simultaneous HTTP connections for maximum speed.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -341,65 +443,29 @@ fun SettingsScreen() {
                 }
             }
         }
+    }
+}
 
-        // Browser Sniffer Preferences
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Built-in Video Sniffer Browser",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Built-in Ad Blocker", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            "Blocks common ad/tracker hosts in the built-in browser",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = settings.adBlockEnabled,
-                        onCheckedChange = { checked ->
-                            DownloadRepository.updateSettings { it.copy(adBlockEnabled = checked) }
-                        }
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Auto-open Quality Picker on Play", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            "Automatically pop up the resolution menu as soon as a video starts playing",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = settings.autoPopupOnVideoPlay,
-                        onCheckedChange = { checked ->
-                            DownloadRepository.updateSettings { it.copy(autoPopupOnVideoPlay = checked) }
-                        }
-                    )
-                }
-            }
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

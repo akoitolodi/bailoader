@@ -1,23 +1,30 @@
 package com.mdm.android.browser
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,19 +51,32 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FindInPage
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Smartphone
-import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -66,6 +86,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -77,24 +98,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.mdm.android.R
 import com.mdm.android.engine.DownloadRepository
 import com.mdm.android.engine.ResolvedMedia
 import com.mdm.android.engine.SniffedKind
 import com.mdm.android.engine.SniffedMedia
 import com.mdm.android.engine.VideoResolver
 import com.mdm.android.ui.components.QualityPickerSheet
+import com.mdm.android.ui.theme.MdmCyan
 import com.mdm.android.ui.theme.MdmEmerald
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 import java.net.URLEncoder
+import java.util.UUID
 
 private data class QuickBookmark(val name: String, val subtitle: String, val url: String)
 
@@ -103,12 +130,37 @@ private val QUICK_BOOKMARKS = listOf(
     QuickBookmark("TikTok", "Auto-Detect Clips", "https://www.tiktok.com"),
     QuickBookmark("Facebook", "Reels & Watch", "https://m.facebook.com/watch"),
     QuickBookmark("Vimeo", "HD & HLS Streams", "https://vimeo.com"),
-    QuickBookmark("Dailymotion", "Multi-Res Video", "https://www.dailymotion.com"),
+    QuickBookmark("Archive.org", "ZIP / ISO / Videos", "https://archive.org"),
     QuickBookmark("HLS Test Player", "Test Auto-Detect", "https://hlsjs.video-dev.org/demo/")
 )
 
 private const val DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+private class BrowserTabState(
+    val id: String = UUID.randomUUID().toString(),
+    val isIncognito: Boolean = false
+) {
+    var showHome by mutableStateOf(true)
+    var addressText by mutableStateOf("")
+    var url by mutableStateOf("")
+    var title by mutableStateOf(if (isIncognito) "Incognito Tab" else "New Tab")
+    var progress by mutableIntStateOf(0)
+    var isLoading by mutableStateOf(false)
+    var canGoBack by mutableStateOf(false)
+    var canGoForward by mutableStateOf(false)
+    var desktopMode by mutableStateOf(false)
+    var blockedCount by mutableIntStateOf(0)
+    val blockedDomains = mutableStateListOf<String>()
+    val detectedMedia = mutableStateListOf<SniffedMedia>()
+    var autoPoppedForUrl: String? = null
+    var webView: WebView? = null
+
+    // Volatile mirrors read off main thread (Chromium IO & JavaBridge)
+    @Volatile var vUrl: String = ""
+    @Volatile var vTitle: String = ""
+    @Volatile var vDesktop: Boolean = false
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -119,50 +171,54 @@ fun SnifferBrowserScreen(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
+
     val settings by DownloadRepository.settings.collectAsState()
+    val shieldConfig by BrowserStore.shieldConfig.collectAsState()
+    val totalBlocked by BrowserStore.totalBlocked.collectAsState()
+    val bookmarks by BrowserStore.bookmarks.collectAsState()
+    val history by BrowserStore.history.collectAsState()
 
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var showHome by remember { mutableStateOf(true) }
-    var addressText by remember { mutableStateOf("") }
-    var currentUrl by remember { mutableStateOf("") }
-    var currentTitle by remember { mutableStateOf("") }
-    var pageProgress by remember { mutableIntStateOf(0) }
-    var isLoadingPage by remember { mutableStateOf(false) }
-    var canGoBack by remember { mutableStateOf(false) }
-    var canGoForward by remember { mutableStateOf(false) }
-    var desktopMode by remember { mutableStateOf(false) }
-
-    // Thread-safe mirror read by Chromium's IO thread (shouldInterceptRequest) & JavaBridge thread
-    val sharedState = remember {
+    // Thread-safe mirror for shields & global browser settings
+    val globalBridge = remember {
         object {
-            @Volatile var url: String = ""
-            @Volatile var title: String = ""
-            @Volatile var desktop: Boolean = false
-            @Volatile var adBlock: Boolean = true
+            @Volatile var shield: ShieldConfig = ShieldConfig()
             @Volatile var autoPopup: Boolean = false
         }
     }
-    sharedState.desktop = desktopMode
-    sharedState.adBlock = settings.adBlockEnabled
-    sharedState.autoPopup = settings.autoPopupOnVideoPlay
+    globalBridge.shield = shieldConfig
+    globalBridge.autoPopup = settings.autoPopupOnVideoPlay
 
-    val detectedMedia = remember { mutableStateListOf<SniffedMedia>() }
+    // Multi-tab state
+    val tabs = remember { mutableStateListOf(BrowserTabState(isIncognito = false)) }
+    var activeTabId by remember { mutableStateOf(tabs.first().id) }
+    val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+
+    // Browser sheets & overlays
+    var showMenu by remember { mutableStateOf(false) }
+    var showShieldsSheet by remember { mutableStateOf(false) }
+    var showTabsSheet by remember { mutableStateOf(false) }
+    var showBookmarksSheet by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
+    var showFindBar by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
     var showDetectedListSheet by remember { mutableStateOf(false) }
 
-    // Active quality picker state
+    // Fullscreen HTML5 video overlay
+    var fullscreenView by remember { mutableStateOf<View?>(null) }
+    var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+    // Active Download / Quality Picker state
     var pickerTarget by remember { mutableStateOf<SniffedMedia?>(null) }
     var pickerLoading by remember { mutableStateOf(false) }
     var pickerResolved by remember { mutableStateOf<ResolvedMedia?>(null) }
     var pickerError by remember { mutableStateOf<String?>(null) }
-    var autoPoppedForUrl by remember { mutableStateOf<String?>(null) }
 
-    fun addDetected(media: SniffedMedia) {
-        if (detectedMedia.none { it.url == media.url }) {
-            // Put HLS manifests and canonical video pages at top
+    fun addDetected(tab: BrowserTabState, media: SniffedMedia) {
+        if (tab.detectedMedia.none { it.url == media.url }) {
             if (media.kind == SniffedKind.HLS || media.kind == SniffedKind.VIDEO_PAGE) {
-                detectedMedia.add(0, media)
+                tab.detectedMedia.add(0, media)
             } else {
-                detectedMedia.add(media)
+                tab.detectedMedia.add(media)
             }
         }
     }
@@ -180,471 +236,1035 @@ fun SnifferBrowserScreen(
         }
     }
 
-    fun navigateTo(input: String) {
+    fun applyCookiePolicy(wv: WebView, isIncognito: Boolean, cfg: ShieldConfig, host: String?) {
+        val cm = CookieManager.getInstance()
+        val shieldsUp = cfg.isUpForHost(host)
+        if (isIncognito) {
+            cm.setAcceptCookie(cfg.cookieMode != CookieBlockMode.BLOCK_ALL)
+            cm.setAcceptThirdPartyCookies(wv, false)
+        } else if (!shieldsUp || cfg.cookieMode == CookieBlockMode.ALLOW_ALL) {
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(wv, true)
+        } else if (cfg.cookieMode == CookieBlockMode.BLOCK_THIRD_PARTY) {
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(wv, false)
+        } else {
+            cm.setAcceptCookie(false)
+            cm.setAcceptThirdPartyCookies(wv, false)
+        }
+    }
+
+    fun buildWebViewForTab(tab: BrowserTabState): WebView {
+        tab.webView?.let { return it }
+        val defaultUa = WebSettings.getDefaultUserAgent(context)
+        val wv = WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            getSettings().apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true // cleared via WebStorage.deleteAllData() when Incognito closes
+                databaseEnabled = !tab.isIncognito
+                cacheMode = if (tab.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+                mediaPlaybackRequiresUserGesture = false
+                allowContentAccess = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                userAgentString = if (tab.desktopMode) DESKTOP_UA else defaultUa
+            }
+            applyCookiePolicy(this, tab.isIncognito, globalBridge.shield, null)
+
+            val jsBridge = object {
+                @JavascriptInterface
+                fun onMediaUrl(url: String, kindHint: String, pageUrl: String, title: String) {
+                    val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
+                    val sniffed = VideoSniffer.classifyNetworkRequest(
+                        requestUrl = url,
+                        pageUrl = pageUrl,
+                        pageTitle = title,
+                        requestHeaders = emptyMap(),
+                        userAgent = ua
+                    ) ?: return
+                    post { addDetected(tab, sniffed) }
+                }
+
+                @JavascriptInterface
+                fun onVideoPlaying(pageUrl: String, title: String) {
+                    val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
+                    val autoPopup = globalBridge.autoPopup
+                    post {
+                        VideoSniffer.detectCanonicalVideoPage(pageUrl, title, ua)?.let { canonical ->
+                            addDetected(tab, canonical)
+                        }
+                        if (autoPopup &&
+                            tab.id == activeTabId &&
+                            tab.detectedMedia.isNotEmpty() &&
+                            tab.autoPoppedForUrl != pageUrl &&
+                            pickerTarget == null
+                        ) {
+                            tab.autoPoppedForUrl = pageUrl
+                            openQualityPicker(tab.detectedMedia.first())
+                        }
+                    }
+                }
+
+                @JavascriptInterface
+                fun onPageUrlChanged(newUrl: String, title: String) {
+                    val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
+                    post {
+                        val changed = !VideoSniffer.samePageIgnoringFragment(tab.url, newUrl)
+                        tab.url = newUrl
+                        tab.vUrl = newUrl
+                        tab.addressText = newUrl
+                        if (title.isNotBlank()) {
+                            tab.title = title
+                            tab.vTitle = title
+                        }
+                        if (changed) {
+                            tab.detectedMedia.clear()
+                            tab.autoPoppedForUrl = null
+                            BrowserStore.recordHistory(tab.title, newUrl, tab.isIncognito)
+                        }
+                        VideoSniffer.detectCanonicalVideoPage(newUrl, title, ua)?.let {
+                            addDetected(tab, it)
+                        }
+                    }
+                }
+            }
+            addJavascriptInterface(jsBridge, "MdmSniffer")
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    tab.progress = newProgress
+                    tab.isLoading = newProgress in 1..99
+                }
+
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    if (!title.isNullOrBlank()) {
+                        tab.title = title
+                        tab.vTitle = title
+                        BrowserStore.recordHistory(title, tab.url, tab.isIncognito)
+                    }
+                }
+
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    fullscreenView = view
+                    fullscreenCallback = callback
+                }
+
+                override fun onHideCustomView() {
+                    fullscreenCallback?.onCustomViewHidden()
+                    fullscreenCallback = null
+                    fullscreenView = null
+                }
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val raw = request?.url?.toString() ?: return false
+                    if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) {
+                        return true // Ignore unknown external schemes safely inside browser
+                    }
+                    val cfg = globalBridge.shield
+                    val cleaned = BailoaderShields.cleanTrackingParams(
+                        BailoaderShields.maybeUpgradeToHttps(raw, cfg),
+                        cfg
+                    )
+                    if (cleaned != raw && request.isForMainFrame) {
+                        view?.loadUrl(cleaned)
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (url != null) {
+                        val changed = !VideoSniffer.samePageIgnoringFragment(tab.url, url)
+                        tab.url = url
+                        tab.vUrl = url
+                        tab.addressText = url
+                        tab.isLoading = true
+                        if (view != null) {
+                            applyCookiePolicy(view, tab.isIncognito, globalBridge.shield, BailoaderShields.extractHost(url))
+                        }
+                        if (changed) {
+                            tab.detectedMedia.clear()
+                            tab.blockedCount = 0
+                            tab.blockedDomains.clear()
+                            tab.autoPoppedForUrl = null
+                        }
+                        val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
+                        VideoSniffer.detectCanonicalVideoPage(url, tab.vTitle, ua)?.let {
+                            addDetected(tab, it)
+                        }
+                    }
+                    tab.canGoBack = view?.canGoBack() == true
+                    tab.canGoForward = view?.canGoForward() == true
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    tab.isLoading = false
+                    tab.canGoBack = view?.canGoBack() == true
+                    tab.canGoForward = view?.canGoForward() == true
+
+                    // Inject Brave-style Bailoader Shields (cosmetic ad/cookie-banner hider + GPC + anti-popup)
+                    val shieldsJs = BailoaderShields.buildInjectionScript(
+                        globalBridge.shield,
+                        BailoaderShields.extractHost(url)
+                    )
+                    if (shieldsJs.isNotEmpty()) {
+                        view?.evaluateJavascript(shieldsJs, null)
+                    }
+                    // Inject Video Sniffer hook
+                    view?.evaluateJavascript(VideoSniffer.SNIFFER_INJECTION_JS, null)
+
+                    if (url != null) {
+                        val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: tab.vTitle
+                        tab.title = pageTitle
+                        tab.vTitle = pageTitle
+                        BrowserStore.recordHistory(pageTitle, url, tab.isIncognito)
+                        val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
+                        VideoSniffer.detectCanonicalVideoPage(url, pageTitle, ua)?.let {
+                            addDetected(tab, it)
+                        }
+                    }
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val reqUrl = request?.url?.toString() ?: return null
+                    val cfg = globalBridge.shield
+
+                    // Brave-style network Ad & Tracker Blocking (sub-resources: scripts, iframes, XHR, pixels, beacons)
+                    if (!request.isForMainFrame) {
+                        val blockedDomain = BailoaderShields.matchBlockedReason(reqUrl, tab.vUrl, cfg)
+                        if (blockedDomain != null) {
+                            view?.post {
+                                tab.blockedCount += 1
+                                if (blockedDomain !in tab.blockedDomains && tab.blockedDomains.size < 30) {
+                                    tab.blockedDomains.add(blockedDomain)
+                                }
+                                BrowserStore.incrementBlocked()
+                            }
+                            return WebResourceResponse(
+                                "text/plain",
+                                "utf-8",
+                                ByteArrayInputStream(ByteArray(0))
+                            )
+                        }
+                    }
+
+                    // Sniff HLS / DASH / direct video & audio streams
+                    val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
+                    val sniffed = VideoSniffer.classifyNetworkRequest(
+                        requestUrl = reqUrl,
+                        pageUrl = tab.vUrl,
+                        pageTitle = tab.vTitle,
+                        requestHeaders = request.requestHeaders ?: emptyMap(),
+                        userAgent = ua
+                    )
+                    if (sniffed != null) {
+                        view?.post { addDetected(tab, sniffed) }
+                    }
+                    return null
+                }
+            }
+
+            // Catch ANY downloadable file click (ZIP, APK, PDF, RAR, 7Z, ISO, MP4, MP3, etc.) straight into Bailoader!
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                val headers = VideoSniffer.buildHeaders(url, tab.vUrl, emptyMap(), userAgent)
+                val guessedName = runCatching {
+                    URLUtil.guessFileName(url, contentDisposition, mimetype)
+                }.getOrNull().orEmpty()
+                val isVideoMime = mimetype?.startsWith("video/", true) == true
+                val isAudioMime = mimetype?.startsWith("audio/", true) == true
+                val kind = when {
+                    isVideoMime -> SniffedKind.DIRECT_VIDEO
+                    isAudioMime -> SniffedKind.DIRECT_AUDIO
+                    else -> SniffedKind.DIRECT_FILE
+                }
+                val direct = SniffedMedia(
+                    url = url,
+                    pageUrl = tab.vUrl,
+                    pageTitle = guessedName.ifBlank { tab.vTitle },
+                    mimeType = mimetype ?: "application/octet-stream",
+                    kind = kind,
+                    headers = headers
+                )
+                openQualityPicker(direct)
+            }
+        }
+        tab.webView = wv
+        return wv
+    }
+
+    fun navigateTab(tab: BrowserTabState, input: String) {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return
-        val target = when {
+        val rawTarget = when {
             trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true) -> trimmed
             trimmed.contains('.') && !trimmed.contains(' ') -> "https://$trimmed"
-            else -> "https://www.google.com/search?q=${URLEncoder.encode(trimmed, "UTF-8")}"
+            else -> "https://duckduckgo.com/?q=${URLEncoder.encode(trimmed, "UTF-8")}"
         }
-        showHome = false
-        addressText = target
-        sharedState.url = target
-        detectedMedia.clear()
-        autoPoppedForUrl = null
-        webViewRef?.loadUrl(target)
+        val target = BailoaderShields.cleanTrackingParams(
+            BailoaderShields.maybeUpgradeToHttps(rawTarget, shieldConfig),
+            shieldConfig
+        )
+        tab.showHome = false
+        tab.addressText = target
+        tab.url = target
+        tab.vUrl = target
+        tab.detectedMedia.clear()
+        tab.blockedCount = 0
+        tab.blockedDomains.clear()
+        tab.autoPoppedForUrl = null
+        buildWebViewForTab(tab).loadUrl(target)
         focusManager.clearFocus()
     }
 
-    BackHandler(enabled = !showHome) {
-        val wv = webViewRef
-        if (wv != null && wv.canGoBack()) {
-            wv.goBack()
-        } else {
-            showHome = true
-            detectedMedia.clear()
+    fun createNewTab(incognito: Boolean): BrowserTabState {
+        val t = BrowserTabState(isIncognito = incognito)
+        tabs.add(t)
+        activeTabId = t.id
+        return t
+    }
+
+    fun closeTab(id: String) {
+        val target = tabs.firstOrNull { it.id == id } ?: return
+        val wasIncognito = target.isIncognito
+        target.webView?.apply {
+            if (wasIncognito) {
+                clearCache(true)
+                clearHistory()
+                clearFormData()
+            }
+            destroy()
+        }
+        target.webView = null
+        tabs.remove(target)
+
+        if (wasIncognito && tabs.none { it.isIncognito }) {
+            BrowserStore.clearCookiesAndSiteStorage()
+            Toast.makeText(context, "Incognito data & cookies wiped", Toast.LENGTH_SHORT).show()
+        }
+
+        if (tabs.isEmpty()) {
+            val fresh = BrowserTabState(isIncognito = false)
+            tabs.add(fresh)
+            activeTabId = fresh.id
+        } else if (activeTabId == id) {
+            activeTabId = tabs.last().id
+        }
+    }
+
+    fun closeAllIncognitoTabs() {
+        val incTabs = tabs.filter { it.isIncognito }
+        incTabs.forEach { t ->
+            t.webView?.apply {
+                clearCache(true)
+                clearHistory()
+                clearFormData()
+                destroy()
+            }
+            t.webView = null
+        }
+        tabs.removeAll { it.isIncognito }
+        BrowserStore.clearCookiesAndSiteStorage()
+        if (tabs.isEmpty()) {
+            tabs.add(BrowserTabState(isIncognito = false))
+        }
+        if (tabs.none { it.id == activeTabId }) {
+            activeTabId = tabs.last().id
+        }
+        Toast.makeText(context, "Closed all Incognito tabs & cleared data", Toast.LENGTH_SHORT).show()
+    }
+
+    BackHandler(enabled = fullscreenView != null || !activeTab.showHome || showFindBar) {
+        when {
+            fullscreenView != null -> {
+                fullscreenCallback?.onCustomViewHidden()
+                fullscreenCallback = null
+                fullscreenView = null
+            }
+            showFindBar -> {
+                showFindBar = false
+                findQuery = ""
+                activeTab.webView?.clearMatches()
+            }
+            activeTab.webView?.canGoBack() == true -> activeTab.webView?.goBack()
+            else -> {
+                activeTab.showHome = true
+                activeTab.detectedMedia.clear()
+            }
+        }
+    }
+
+    LaunchedEffect(activeTab.id, shieldConfig) {
+        showFindBar = false
+        findQuery = ""
+        activeTab.webView?.let { wv ->
+            applyCookiePolicy(wv, activeTab.isIncognito, shieldConfig, BailoaderShields.extractHost(activeTab.url))
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            webViewRef?.destroy()
-            webViewRef = null
+            tabs.forEach { t ->
+                t.webView?.destroy()
+                t.webView = null
+            }
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Top Browser Bar
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 2.dp
-        ) {
-            Column {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 6.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(
-                        onClick = {
-                            if (!showHome && webViewRef?.canGoBack() == true) {
-                                webViewRef?.goBack()
-                            } else {
-                                showHome = true
-                                detectedMedia.clear()
-                            }
-                        },
-                        enabled = !showHome
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                    }
+    val currentHost = BailoaderShields.extractHost(activeTab.url)
+    val siteShieldsUp = shieldConfig.isUpForHost(currentHost)
+    val isHttps = activeTab.url.startsWith("https://", ignoreCase = true)
+    val isBookmarked = !activeTab.showHome && bookmarks.any { it.url == activeTab.url }
 
-                    // Address input pill
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top Brave-style Browser Bar (turns deep purple in Incognito Mode!)
+            Surface(
+                color = if (activeTab.isIncognito) IncognitoSurface else MaterialTheme.colorScheme.surface,
+                tonalElevation = 2.dp
+            ) {
+                Column {
                     Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .height(42.dp)
-                            .clip(RoundedCornerShape(21.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .padding(horizontal = 14.dp),
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Search,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        BasicTextField(
-                            value = addressText,
-                            onValueChange = { addressText = it },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                            keyboardActions = KeyboardActions(onGo = { navigateTo(addressText) }),
-                            decorationBox = { inner ->
-                                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                                    if (addressText.isEmpty()) {
-                                        Text(
-                                            text = "Search or enter video URL...",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                        // Address Bar Pill
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(21.dp))
+                                .background(
+                                    if (activeTab.isIncognito) Color(0xFF2D1B4E)
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = when {
+                                    activeTab.isIncognito -> Icons.Rounded.VisibilityOff
+                                    isHttps -> Icons.Rounded.Lock
+                                    else -> Icons.Rounded.Search
+                                },
+                                contentDescription = null,
+                                tint = when {
+                                    activeTab.isIncognito -> IncognitoPurple
+                                    isHttps -> MdmEmerald
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            BasicTextField(
+                                value = activeTab.addressText,
+                                onValueChange = { activeTab.addressText = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(
+                                    if (activeTab.isIncognito) IncognitoPurple
+                                    else MaterialTheme.colorScheme.primary
+                                ),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(onGo = { navigateTab(activeTab, activeTab.addressText) }),
+                                decorationBox = { inner ->
+                                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                                        if (activeTab.addressText.isEmpty()) {
+                                            Text(
+                                                text = if (activeTab.isIncognito) "Incognito search or URL..." else "Search or enter URL...",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        inner()
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (activeTab.addressText.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { activeTab.addressText = "" },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.width(6.dp))
+
+                        // Brave-style Bailoader Shields button with live blocked count
+                        Surface(
+                            onClick = { showShieldsSheet = true },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (siteShieldsUp) MdmEmerald.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(
+                                1.dp,
+                                if (siteShieldsUp) MdmEmerald.copy(alpha = 0.6f) else Color.Transparent
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Shield,
+                                    contentDescription = "Bailoader Shields",
+                                    tint = if (siteShieldsUp) MdmEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                if (activeTab.blockedCount > 0 && siteShieldsUp) {
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        text = activeTab.blockedCount.toString(),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MdmEmerald
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.width(6.dp))
+
+                        // Tab Switcher Counter Box [N]
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(
+                                    width = 1.8.dp,
+                                    color = if (activeTab.isIncognito) IncognitoPurple else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .clickable { showTabsSheet = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = tabs.size.toString(),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (activeTab.isIncognito) IncognitoPurple else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
+                        // Overflow Browser Menu
+                        Box {
+                            IconButton(
+                                onClick = { showMenu = true },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Rounded.MoreVert, contentDescription = "Browser menu")
+                            }
+                            DropdownMenu(
+                                expanded = showMenu,
+                                onDismissRequest = { showMenu = false }
+                            ) {
+                                // Top navigation icon bar (Back, Forward, Reload, Bookmark, Share)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            showMenu = false
+                                            if (activeTab.webView?.canGoBack() == true) activeTab.webView?.goBack()
+                                        },
+                                        enabled = !activeTab.showHome && activeTab.canGoBack
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            showMenu = false
+                                            if (activeTab.webView?.canGoForward() == true) activeTab.webView?.goForward()
+                                        },
+                                        enabled = !activeTab.showHome && activeTab.canGoForward
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            showMenu = false
+                                            if (activeTab.isLoading) activeTab.webView?.stopLoading()
+                                            else activeTab.webView?.reload()
+                                        },
+                                        enabled = !activeTab.showHome
+                                    ) {
+                                        Icon(
+                                            if (activeTab.isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                                            contentDescription = "Reload"
                                         )
                                     }
-                                    inner()
+                                    IconButton(
+                                        onClick = {
+                                            showMenu = false
+                                            val saved = BrowserStore.toggleBookmark(activeTab.title, activeTab.url)
+                                            Toast.makeText(
+                                                context,
+                                                if (saved) "Bookmarked" else "Bookmark removed",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        enabled = !activeTab.showHome && activeTab.url.isNotBlank()
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                            contentDescription = "Bookmark",
+                                            tint = if (isBookmarked) MdmEmerald else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            showMenu = false
+                                            if (activeTab.url.isNotBlank()) {
+                                                val share = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, activeTab.url)
+                                                }
+                                                context.startActivity(Intent.createChooser(share, "Share link"))
+                                            }
+                                        },
+                                        enabled = !activeTab.showHome && activeTab.url.isNotBlank()
+                                    ) {
+                                        Icon(Icons.Rounded.Share, contentDescription = "Share")
+                                    }
                                 }
-                            },
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (addressText.isNotEmpty()) {
-                            IconButton(
-                                onClick = { addressText = "" },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                                HorizontalDivider()
+
+                                DropdownMenuItem(
+                                    text = { Text("New Tab") },
+                                    leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                                    onClick = {
+                                        showMenu = false
+                                        createNewTab(incognito = false)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("New Incognito Tab", color = IncognitoPurple) },
+                                    leadingIcon = { Icon(Icons.Rounded.VisibilityOff, contentDescription = null, tint = IncognitoPurple) },
+                                    onClick = {
+                                        showMenu = false
+                                        createNewTab(incognito = true)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Bookmarks") },
+                                    leadingIcon = { Icon(Icons.Rounded.Bookmark, contentDescription = null) },
+                                    onClick = {
+                                        showMenu = false
+                                        showBookmarksSheet = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("History") },
+                                    leadingIcon = { Icon(Icons.Rounded.History, contentDescription = null) },
+                                    onClick = {
+                                        showMenu = false
+                                        showHistorySheet = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Find in Page") },
+                                    leadingIcon = { Icon(Icons.Rounded.FindInPage, contentDescription = null) },
+                                    enabled = !activeTab.showHome,
+                                    onClick = {
+                                        showMenu = false
+                                        showFindBar = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (activeTab.desktopMode) "Desktop Site (ON)" else "Desktop Site") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.Computer,
+                                            contentDescription = null,
+                                            tint = if (activeTab.desktopMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    },
+                                    onClick = {
+                                        showMenu = false
+                                        activeTab.desktopMode = !activeTab.desktopMode
+                                        activeTab.vDesktop = activeTab.desktopMode
+                                        activeTab.webView?.let { wv ->
+                                            wv.settings.userAgentString = if (activeTab.desktopMode) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
+                                            wv.settings.useWideViewPort = activeTab.desktopMode
+                                            wv.settings.loadWithOverviewMode = activeTab.desktopMode
+                                            if (!activeTab.showHome) wv.reload()
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Home Page") },
+                                    leadingIcon = { Icon(Icons.Rounded.Home, contentDescription = null) },
+                                    onClick = {
+                                        showMenu = false
+                                        activeTab.showHome = true
+                                    }
+                                )
                             }
                         }
                     }
 
-                    IconButton(onClick = {
-                        desktopMode = !desktopMode
-                        sharedState.desktop = desktopMode
-                        webViewRef?.let { wv ->
-                            wv.settings.userAgentString = if (desktopMode) DESKTOP_UA else WebSettings.getDefaultUserAgent(context)
-                            wv.settings.useWideViewPort = desktopMode
-                            wv.settings.loadWithOverviewMode = desktopMode
-                            if (!showHome) wv.reload()
+                    // Inline Find-in-Page Bar
+                    if (showFindBar) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            BasicTextField(
+                                value = findQuery,
+                                onValueChange = { q ->
+                                    findQuery = q
+                                    activeTab.webView?.findAllAsync(q)
+                                },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                decorationBox = { inner ->
+                                    Box(Modifier.fillMaxWidth()) {
+                                        if (findQuery.isEmpty()) {
+                                            Text("Find in page...", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        inner()
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { activeTab.webView?.findNext(false) }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Previous")
+                            }
+                            IconButton(onClick = { activeTab.webView?.findNext(true) }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Next")
+                            }
+                            IconButton(
+                                onClick = {
+                                    showFindBar = false
+                                    findQuery = ""
+                                    activeTab.webView?.clearMatches()
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close find")
+                            }
                         }
-                        Toast.makeText(
-                            context,
-                            if (desktopMode) "Desktop mode ON" else "Mobile mode ON",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }) {
-                        Icon(
-                            imageVector = if (desktopMode) Icons.Rounded.Computer else Icons.Rounded.Smartphone,
-                            contentDescription = "Toggle Desktop Mode",
-                            tint = if (desktopMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+
+                    if (activeTab.isLoading && !activeTab.showHome) {
+                        LinearProgressIndicator(
+                            progress = { activeTab.progress / 100f },
+                            color = if (activeTab.isIncognito) IncognitoPurple else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.5.dp)
                         )
                     }
-
-                    IconButton(onClick = {
-                        if (showHome) {
-                            navigateTo(addressText)
-                        } else if (isLoadingPage) {
-                            webViewRef?.stopLoading()
-                        } else {
-                            webViewRef?.reload()
-                        }
-                    }) {
-                        Icon(
-                            imageVector = if (isLoadingPage) Icons.Rounded.Close else Icons.Rounded.Refresh,
-                            contentDescription = "Reload"
-                        )
-                    }
-
-                    IconButton(onClick = {
-                        showHome = true
-                        detectedMedia.clear()
-                    }) {
-                        Icon(Icons.Rounded.Home, contentDescription = "Home")
-                    }
-                }
-
-                if (isLoadingPage && !showHome) {
-                    LinearProgressIndicator(
-                        progress = { pageProgress / 100f },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.5.dp)
-                    )
                 }
             }
-        }
 
-        // Main Browser Viewport
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            // Keep WebView alive while switching between Home and active page
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        val defaultUa = WebSettings.getDefaultUserAgent(ctx)
-                        getSettings().apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            mediaPlaybackRequiresUserGesture = false
-                            allowContentAccess = true
-                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            userAgentString = defaultUa
+            // Viewport: Active Tab's WebView container OR New Tab Start Page
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx -> FrameLayout(ctx) },
+                    update = { container ->
+                        val desired = if (!activeTab.showHome) buildWebViewForTab(activeTab) else null
+                        if (desired == null) {
+                            container.removeAllViews()
+                        } else if (container.childCount != 1 || container.getChildAt(0) !== desired) {
+                            container.removeAllViews()
+                            (desired.parent as? ViewGroup)?.removeView(desired)
+                            container.addView(desired)
                         }
-                        CookieManager.getInstance().setAcceptCookie(true)
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-
-                        val jsBridge = object {
-                            @JavascriptInterface
-                            fun onMediaUrl(url: String, kindHint: String, pageUrl: String, title: String) {
-                                val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
-                                val sniffed = VideoSniffer.classifyNetworkRequest(
-                                    requestUrl = url,
-                                    pageUrl = pageUrl,
-                                    pageTitle = title,
-                                    requestHeaders = emptyMap(),
-                                    userAgent = ua
-                                ) ?: return
-                                post { addDetected(sniffed) }
-                            }
-
-                            @JavascriptInterface
-                            fun onVideoPlaying(pageUrl: String, title: String) {
-                                val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
-                                val autoPopup = sharedState.autoPopup
-                                post {
-                                    VideoSniffer.detectCanonicalVideoPage(pageUrl, title, ua)?.let { canonical ->
-                                        addDetected(canonical)
-                                    }
-                                    if (autoPopup &&
-                                        detectedMedia.isNotEmpty() &&
-                                        autoPoppedForUrl != pageUrl &&
-                                        pickerTarget == null
-                                    ) {
-                                        autoPoppedForUrl = pageUrl
-                                        openQualityPicker(detectedMedia.first())
-                                    }
-                                }
-                            }
-
-                            @JavascriptInterface
-                            fun onPageUrlChanged(newUrl: String, title: String) {
-                                val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
-                                post {
-                                    val changed = !VideoSniffer.samePageIgnoringFragment(currentUrl, newUrl)
-                                    currentUrl = newUrl
-                                    sharedState.url = newUrl
-                                    addressText = newUrl
-                                    if (title.isNotBlank()) {
-                                        currentTitle = title
-                                        sharedState.title = title
-                                    }
-                                    if (changed) {
-                                        detectedMedia.clear()
-                                        autoPoppedForUrl = null
-                                    }
-                                    VideoSniffer.detectCanonicalVideoPage(newUrl, title, ua)?.let {
-                                        addDetected(it)
-                                    }
-                                }
-                            }
-                        }
-                        addJavascriptInterface(jsBridge, "MdmSniffer")
-
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                pageProgress = newProgress
-                                isLoadingPage = newProgress in 1..99
-                            }
-
-                            override fun onReceivedTitle(view: WebView?, title: String?) {
-                                if (!title.isNullOrBlank()) {
-                                    currentTitle = title
-                                    sharedState.title = title
-                                }
-                            }
-                        }
-
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                super.onPageStarted(view, url, favicon)
-                                if (url != null) {
-                                    val changed = !VideoSniffer.samePageIgnoringFragment(currentUrl, url)
-                                    currentUrl = url
-                                    sharedState.url = url
-                                    addressText = url
-                                    isLoadingPage = true
-                                    if (changed) {
-                                        detectedMedia.clear()
-                                        autoPoppedForUrl = null
-                                    }
-                                    val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
-                                    VideoSniffer.detectCanonicalVideoPage(url, sharedState.title, ua)?.let {
-                                        addDetected(it)
-                                    }
-                                }
-                                canGoBack = view?.canGoBack() == true
-                                canGoForward = view?.canGoForward() == true
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                super.onPageFinished(view, url)
-                                isLoadingPage = false
-                                canGoBack = view?.canGoBack() == true
-                                canGoForward = view?.canGoForward() == true
-                                view?.evaluateJavascript(VideoSniffer.SNIFFER_INJECTION_JS, null)
-                                if (url != null) {
-                                    val title = view?.title?.takeIf { it.isNotBlank() } ?: sharedState.title
-                                    sharedState.title = title
-                                    val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
-                                    VideoSniffer.detectCanonicalVideoPage(url, title, ua)?.let {
-                                        addDetected(it)
-                                    }
-                                }
-                            }
-
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): WebResourceResponse? {
-                                val reqUrl = request?.url?.toString() ?: return null
-                                if (sharedState.adBlock && VideoSniffer.isAdRequest(reqUrl)) {
-                                    return WebResourceResponse(
-                                        "text/plain",
-                                        "utf-8",
-                                        ByteArrayInputStream(ByteArray(0))
-                                    )
-                                }
-                                val ua = if (sharedState.desktop) DESKTOP_UA else defaultUa
-                                val sniffed = VideoSniffer.classifyNetworkRequest(
-                                    requestUrl = reqUrl,
-                                    pageUrl = sharedState.url,
-                                    pageTitle = sharedState.title,
-                                    requestHeaders = request.requestHeaders ?: emptyMap(),
-                                    userAgent = ua
-                                )
-                                if (sniffed != null) {
-                                    view?.post { addDetected(sniffed) }
-                                }
-                                return null
-                            }
-                        }
-
-                        // Catch direct file clicks (.zip, .apk, .mp4, .pdf) straight into MDM!
-                        setDownloadListener { url, userAgent, _, mimetype, _ ->
-                            val headers = VideoSniffer.buildHeaders(url, currentUrl, emptyMap(), userAgent)
-                            val direct = SniffedMedia(
-                                url = url,
-                                pageUrl = currentUrl,
-                                pageTitle = currentTitle,
-                                mimeType = mimetype ?: "application/octet-stream",
-                                kind = SniffedKind.DIRECT_VIDEO,
-                                headers = headers
-                            )
-                            openQualityPicker(direct)
-                        }
-
-                        webViewRef = this
                     }
-                }
-            )
+                )
 
-            // Home Quick-Launch Overlay
-            if (showHome) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background)
-                        .padding(horizontal = 18.dp, vertical = 20.dp)
-                ) {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        Text(
-                            text = "MDM Video Sniffer Browser",
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "Play any video below or open any website. When a video plays, the floating Download button lights up automatically so you can pick a resolution.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(20.dp))
-
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(2),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            items(QUICK_BOOKMARKS) { bm ->
-                                Card(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable { navigateTo(bm.url) },
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = MaterialTheme.colorScheme.surface
-                                    )
-                                ) {
-                                    Column(modifier = Modifier.padding(14.dp)) {
+                // Home / New Tab Dashboard
+                if (activeTab.showHome) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                if (activeTab.isIncognito) Color(0xFF130B20)
+                                else MaterialTheme.colorScheme.background
+                            )
+                            .padding(horizontal = 18.dp, vertical = 16.dp)
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            // Branded Header + Incognito indicator
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                if (activeTab.isIncognito) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(46.dp)
+                                            .clip(CircleShape)
+                                            .background(IncognitoPurple.copy(alpha = 0.25f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.PlayCircle,
+                                            Icons.Rounded.VisibilityOff,
                                             contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(28.dp)
+                                            tint = IncognitoPurple,
+                                            modifier = Modifier.size(26.dp)
                                         )
-                                        Spacer(Modifier.height(8.dp))
+                                    }
+                                } else {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.ic_bailoader_logo),
+                                        contentDescription = "Bailoader",
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                    )
+                                }
+                                Column {
+                                    Text(
+                                        text = if (activeTab.isIncognito) "Incognito Mode" else "Bailoader",
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = if (activeTab.isIncognito) {
+                                            "Private browsing · Zero history · Cookies wiped on close"
+                                        } else {
+                                            "Download anything · Brave-style Shields active"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(14.dp))
+
+                            // Brave-style Privacy Stats Card
+                            Surface(
+                                onClick = { showShieldsSheet = true },
+                                color = if (activeTab.isIncognito) IncognitoSurface else MaterialTheme.colorScheme.surface,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
                                         Text(
-                                            text = bm.name,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold
+                                            text = "$totalBlocked",
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MdmEmerald
                                         )
                                         Text(
-                                            text = bm.subtitle,
+                                            text = "Ads & Trackers Blocked",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(
+                                            text = shieldConfig.cookieMode.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MdmCyan
+                                        )
+                                        Text(
+                                            text = if (shieldConfig.upgradeHttps) "HTTPS Upgrade ON" else "Tap to configure",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                 }
                             }
-                        }
 
-                        Spacer(Modifier.height(22.dp))
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Spacer(Modifier.height(16.dp))
+
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(2),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.VideoLibrary,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Spacer(Modifier.width(12.dp))
-                                Text(
-                                    text = "Tip: You can also tap Share -> Download with MDM inside the YouTube, TikTok, Instagram, or Chrome apps!",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                                items(QUICK_BOOKMARKS) { bm ->
+                                    Card(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .clickable { navigateTab(activeTab, bm.url) },
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (activeTab.isIncognito) IncognitoSurface else MaterialTheme.colorScheme.surface
+                                        )
+                                    ) {
+                                        Column(modifier = Modifier.padding(13.dp)) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PlayCircle,
+                                                contentDescription = null,
+                                                tint = if (activeTab.isIncognito) IncognitoPurple else MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(26.dp)
+                                            )
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                text = bm.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = bm.subtitle,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // Floating Auto-Detected Video Download Pill (IDM-style!)
-            androidx.compose.animation.AnimatedVisibility(
-                visible = !showHome && detectedMedia.isNotEmpty(),
-                enter = scaleIn() + fadeIn(),
-                exit = scaleOut() + fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(16.dp)
-            ) {
-                val count = detectedMedia.size
-                ExtendedFloatingActionButton(
-                    onClick = {
-                        if (count == 1) {
-                            openQualityPicker(detectedMedia.first())
-                        } else {
-                            showDetectedListSheet = true
+                // Floating Auto-Detected Download Pill inside Browser
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !activeTab.showHome && activeTab.detectedMedia.isNotEmpty(),
+                    enter = scaleIn() + fadeIn(),
+                    exit = scaleOut() + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(16.dp)
+                ) {
+                    val count = activeTab.detectedMedia.size
+                    ExtendedFloatingActionButton(
+                        onClick = {
+                            if (count == 1) {
+                                openQualityPicker(activeTab.detectedMedia.first())
+                            } else {
+                                showDetectedListSheet = true
+                            }
+                        },
+                        containerColor = MdmEmerald,
+                        contentColor = Color.White,
+                        shape = RoundedCornerShape(28.dp),
+                        icon = { Icon(Icons.Rounded.Download, contentDescription = "Download detected media") },
+                        text = {
+                            val singleKind = activeTab.detectedMedia.firstOrNull()?.kind
+                            val label = when {
+                                count > 1 -> "$count Items Detected"
+                                singleKind == SniffedKind.DIRECT_FILE -> "Download File"
+                                singleKind == SniffedKind.DIRECT_AUDIO -> "Download Audio"
+                                else -> "Download Video"
+                            }
+                            Text(
+                                text = label,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
-                    },
-                    containerColor = MdmEmerald,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    shape = RoundedCornerShape(28.dp),
-                    icon = {
-                        Icon(Icons.Rounded.Download, contentDescription = "Download detected video")
-                    },
-                    text = {
-                        Text(
-                            text = if (count == 1) "Download Video" else "$count Videos Detected",
-                            fontWeight = FontWeight.Bold
-                        )
+                    )
+                }
+            }
+        }
+
+        // Fullscreen HTML5 Video Container Overlay
+        if (fullscreenView != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        FrameLayout(ctx).apply {
+                            val v = fullscreenView
+                            if (v != null) {
+                                (v.parent as? ViewGroup)?.removeView(v)
+                                addView(v)
+                            }
+                        }
                     }
                 )
             }
         }
+    }
+
+    // Shields Sheet
+    if (showShieldsSheet) {
+        ShieldsBottomSheet(
+            currentHost = currentHost,
+            pageBlockedCount = activeTab.blockedCount,
+            pageBlockedDomains = activeTab.blockedDomains.toList(),
+            totalBlockedLifetime = totalBlocked,
+            config = shieldConfig,
+            onDismiss = { showShieldsSheet = false },
+            onShieldsChanged = {
+                val cfg = BrowserStore.shieldConfig.value
+                globalBridge.shield = cfg
+                activeTab.webView?.let { wv ->
+                    applyCookiePolicy(wv, activeTab.isIncognito, cfg, currentHost)
+                    if (!activeTab.showHome) wv.reload()
+                }
+            }
+        )
+    }
+
+    // Tab Switcher Sheet
+    if (showTabsSheet) {
+        TabsBottomSheet(
+            tabs = tabs.map { BrowserTabSummary(it.id, it.title, it.url, it.isIncognito) },
+            activeTabId = activeTab.id,
+            onSelectTab = { activeTabId = it },
+            onCloseTab = { closeTab(it) },
+            onNewTab = { createNewTab(it) },
+            onCloseAllIncognito = {
+                closeAllIncognitoTabs()
+                showTabsSheet = false
+            },
+            onDismiss = { showTabsSheet = false }
+        )
+    }
+
+    // Bookmarks / History Sheet
+    if (showBookmarksSheet || showHistorySheet) {
+        BookmarksHistorySheet(
+            showHistoryInitially = showHistorySheet,
+            bookmarks = bookmarks,
+            history = history,
+            onOpenUrl = { navigateTab(activeTab, it) },
+            onDeleteBookmark = { BrowserStore.removeBookmark(it) },
+            onDeleteHistory = { BrowserStore.removeHistoryItem(it) },
+            onClearHistory = { BrowserStore.clearHistory() },
+            onDismiss = {
+                showBookmarksSheet = false
+                showHistorySheet = false
+            }
+        )
     }
 
     // Multiple detected videos chooser sheet
@@ -656,7 +1276,7 @@ fun SnifferBrowserScreen(
                     .padding(horizontal = 18.dp, vertical = 8.dp)
             ) {
                 Text(
-                    text = "Detected Media on Page (${detectedMedia.size})",
+                    text = "Detected Media on Page (${activeTab.detectedMedia.size})",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -665,7 +1285,7 @@ fun SnifferBrowserScreen(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(detectedMedia, key = { it.url }) { item ->
+                    items(activeTab.detectedMedia, key = { it.url }) { item ->
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -698,7 +1318,7 @@ fun SnifferBrowserScreen(
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = item.pageTitle.ifBlank { "Video Stream" },
+                                        text = item.pageTitle.ifBlank { "Detected Stream" },
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -720,22 +1340,24 @@ fun SnifferBrowserScreen(
         }
     }
 
-    // Resolution & Quality Picker Sheet
+    // Resolution & File Download Sheet
     if (pickerTarget != null) {
         val target = pickerTarget!!
         QualityPickerSheet(
             isLoading = pickerLoading,
-            loadingMessage = if (target.kind == SniffedKind.HLS) {
-                "Reading HLS resolutions with MDM Rust engine..."
-            } else {
-                "Extracting available resolutions..."
+            loadingMessage = when (target.kind) {
+                SniffedKind.HLS -> "Reading HLS resolutions with Bailoader Rust engine..."
+                SniffedKind.DIRECT_FILE -> "Probing file size & name with Bailoader engine..."
+                else -> "Extracting available resolutions..."
             },
             resolved = pickerResolved,
             errorMessage = pickerError,
             defaultConnections = settings.defaultConnections,
             onDismiss = { pickerTarget = null },
             onRetry = { openQualityPicker(target, forceYtdlp = false) },
-            onDeepLookup = { openQualityPicker(target, forceYtdlp = true) },
+            onDeepLookup = if (target.kind == SniffedKind.DIRECT_FILE) null else {
+                { openQualityPicker(target, forceYtdlp = true) }
+            },
             onStartDownload = { choice, customFileName, conns ->
                 DownloadRepository.enqueueChoice(
                     title = pickerResolved?.title ?: target.pageTitle,
@@ -745,7 +1367,7 @@ fun SnifferBrowserScreen(
                     pageUrl = target.pageUrl
                 )
                 pickerTarget = null
-                Toast.makeText(context, "Download started (${conns} connections)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Bailoader started ($conns connections)", Toast.LENGTH_SHORT).show()
                 onOpenDownloadsTab()
             }
         )

@@ -1,8 +1,8 @@
 <resources>
-    <string name="app_name">MDM Mobile</string>
-    <string name="share_action_label">Download with MDM</string>
+    <string name="app_name">Bailoader - Download anything</string>
+    <string name="share_action_label">Download with Bailoader</string>
     <string name="notification_channel_downloads">Active Downloads</string>
     <string name="notification_channel_completed">Completed Downloads</string>
-    <string name="accessibility_service_label">MDM Browser URL Detector</string>
-    <string name="accessibility_service_description">Reads only the address bar in mobile browsers (Chrome, Brave, Edge, Firefox, Samsung Internet) to light up the MDM Floating Download Button automatically when a video page is open. Never reads passwords or non-browser apps.</string>
+    <string name="accessibility_service_label">Bailoader Browser URL Detector</string>
+    <string name="accessibility_service_description">Reads only the address bar in mobile browsers (Chrome, Brave, Edge, Firefox, Samsung Internet) to light up the Bailoader Floating Download Button automatically when a downloadable video or file is detected. Never reads passwords or non-browser apps.</string>
 </resources>

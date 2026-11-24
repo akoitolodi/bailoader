@@ -40,9 +40,16 @@ object MediaPublisher {
             "m4a" -> "audio/mp4"
             "opus" -> "audio/opus"
             "flac" -> "audio/flac"
-            "apk" -> "application/vnd.android.package-archive"
+            "apk", "apks", "xapk" -> "application/vnd.android.package-archive"
             "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "tar" -> "application/x-tar"
+            "gz", "tgz" -> "application/gzip"
+            "xz" -> "application/x-xz"
             "pdf" -> "application/pdf"
+            "epub" -> "application/epub+zip"
+            "iso", "img", "bin", "exe", "dmg" -> "application/octet-stream"
             else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
                 ?: "application/octet-stream"
         }
@@ -59,7 +66,7 @@ object MediaPublisher {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, desiredFileName)
                 put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MDM")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Bailoader")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri: Uri? = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -77,7 +84,7 @@ object MediaPublisher {
                     sourceFile.delete()
                     return PublishedFile(
                         uri = uri.toString(),
-                        displayPath = "Downloads/MDM/$desiredFileName",
+                        displayPath = "Downloads/Bailoader/$desiredFileName",
                         mimeType = mime
                     )
                 } catch (e: Exception) {
@@ -90,7 +97,7 @@ object MediaPublisher {
         // Fallback for API 26-28 or if MediaStore insert returned null
         val destDir = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "MDM"
+            "Bailoader"
         )
         if (!destDir.exists()) destDir.mkdirs()
         var target = File(destDir, desiredFileName)
@@ -113,7 +120,7 @@ object MediaPublisher {
         )
         return PublishedFile(
             uri = contentUri.toString(),
-            displayPath = "Downloads/MDM/${target.name}",
+            displayPath = "Downloads/Bailoader/${target.name}",
             mimeType = mime
         )
     }

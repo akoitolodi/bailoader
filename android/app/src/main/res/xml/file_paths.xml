@@ -2,6 +2,6 @@
 <paths>
     <external-files-path name="staging" path="staging/" />
     <external-files-path name="downloads_internal" path="downloads/" />
-    <external-path name="public_downloads" path="Download/MDM/" />
+    <external-path name="public_downloads" path="Download/Bailoader/" />
     <cache-path name="cache" path="." />
 </paths>

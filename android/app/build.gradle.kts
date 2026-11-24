@@ -12,8 +12,8 @@ android {
         applicationId = "com.mdm.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.5.2-android.2"
+        versionCode = 3
+        versionName = "0.5.2-bailoader.3"
 
         vectorDrawables {
             useSupportLibrary = true

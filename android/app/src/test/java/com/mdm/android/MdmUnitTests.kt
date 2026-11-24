@@ -261,6 +261,84 @@ class MdmUnitTests {
         assertEquals("1.0 MB", FormatUtils.bytes(1024L * 1024L))
     }
 
+    @Test
+    fun bailoaderShieldsAndArbitraryFileDetectionWork() {
+        val cfg = com.mdm.android.browser.ShieldConfig()
+
+        // Ad & tracker blocking
+        assertNotNull(
+            com.mdm.android.browser.BailoaderShields.matchBlockedReason(
+                "https://securepubads.g.doubleclick.net/gampad/ads",
+                "https://news.example.com/article",
+                cfg
+            )
+        )
+        assertNotNull(
+            com.mdm.android.browser.BailoaderShields.matchBlockedReason(
+                "https://connect.facebook.net/en_US/fbevents.js",
+                "https://shop.example.com/item",
+                cfg
+            )
+        )
+        assertNull(
+            com.mdm.android.browser.BailoaderShields.matchBlockedReason(
+                "https://cdn.example.com/video/master.m3u8",
+                "https://example.com/watch",
+                cfg
+            )
+        )
+        assertNull(
+            com.mdm.android.browser.BailoaderShields.matchBlockedReason(
+                "https://t.co/abc123",
+                "https://x.com/user/status/1",
+                cfg
+            )
+        )
+
+        // Per-site Shields DOWN bypasses blocking for that host only
+        val siteDisabled = cfg.copy(disabledDomains = setOf("news.example.com"))
+        assertNull(
+            com.mdm.android.browser.BailoaderShields.matchBlockedReason(
+                "https://securepubads.g.doubleclick.net/gampad/ads",
+                "https://news.example.com/article",
+                siteDisabled
+            )
+        )
+
+        // Deterministic setSiteShields when global shields were OFF
+        com.mdm.android.browser.BrowserStore.updateShields { it.copy(shieldsEnabled = false, disabledDomains = emptySet()) }
+        com.mdm.android.browser.BrowserStore.setSiteShields("www.news.example.com", true)
+        assertTrue(com.mdm.android.browser.BrowserStore.shieldConfig.value.isUpForHost("news.example.com"))
+        com.mdm.android.browser.BrowserStore.setSiteShields("www.news.example.com", false)
+        assertFalse(com.mdm.android.browser.BrowserStore.shieldConfig.value.isUpForHost("news.example.com"))
+        assertTrue(com.mdm.android.browser.BrowserStore.shieldConfig.value.isUpForHost("other.example.com"))
+        com.mdm.android.browser.BrowserStore.updateShields { com.mdm.android.browser.ShieldConfig() }
+
+        // Tracking query param stripping preserves video ID `v` while stripping `utm_*`, `si`, `fbclid`
+        assertEquals(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            com.mdm.android.browser.BailoaderShields.cleanTrackingParams(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=tracking123&utm_source=share&fbclid=abc",
+                cfg
+            )
+        )
+
+        // HTTPS upgrade upgrades public HTTP but leaves LAN/localhost untouched
+        assertEquals(
+            "https://example.com/file.zip",
+            com.mdm.android.browser.BailoaderShields.maybeUpgradeToHttps("http://example.com/file.zip", cfg)
+        )
+        assertEquals(
+            "http://192.168.1.5:8080/test.zip",
+            com.mdm.android.browser.BailoaderShields.maybeUpgradeToHttps("http://192.168.1.5:8080/test.zip", cfg)
+        )
+
+        // Arbitrary file detection (ZIP, APK, PDF, ISO) in browser URL watcher
+        assertTrue(com.mdm.android.overlay.MdmUrlWatcherService.isDownloadablePageOrMedia("https://github.com/org/repo/releases/download/v1/app.apk"))
+        assertTrue(com.mdm.android.overlay.MdmUrlWatcherService.isDownloadablePageOrMedia("https://files.example.com/archive.zip?dl=1"))
+        assertTrue(com.mdm.android.overlay.MdmUrlWatcherService.isDownloadablePageOrMedia("https://docs.example.com/manual.pdf"))
+    }
+
     private fun setField(target: Any, name: String, value: Any?) {
         val f = target.javaClass.getDeclaredField(name)
         f.isAccessible = true

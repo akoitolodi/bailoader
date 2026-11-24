@@ -37,7 +37,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Transparent bottom-sheet receiver for Share -> MDM and Floating Bubble quick capture -->
+        <!-- Transparent bottom-sheet receiver for Share -> Bailoader and downloadable file links -->
         <activity
             android:name=".ShareReceiverActivity"
             android:excludeFromRecents="true"
@@ -60,6 +60,12 @@
                 <data android:mimeType="video/*" />
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-rar-compressed" />
+                <data android:mimeType="application/vnd.rar" />
+                <data android:mimeType="application/x-7z-compressed" />
+                <data android:mimeType="application/gzip" />
+                <data android:mimeType="application/x-tar" />
+                <data android:mimeType="application/pdf" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/vnd.android.package-archive" />
             </intent-filter>
@@ -76,7 +82,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Floating video download button overlay" />
+                android:value="Floating download button overlay" />
         </service>
 
         <service

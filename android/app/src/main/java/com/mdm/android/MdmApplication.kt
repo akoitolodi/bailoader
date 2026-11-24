@@ -25,6 +25,7 @@ class MdmApplication : Application() {
         super.onCreate()
         DownloadForegroundService.ensureChannels(this)
         DownloadRepository.init(this)
+        com.mdm.android.browser.BrowserStore.init(this)
 
         appScope.launch {
             try {

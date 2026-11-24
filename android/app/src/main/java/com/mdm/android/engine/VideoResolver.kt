@@ -67,8 +67,14 @@ object VideoResolver {
             return@withContext resolveWithYtdlp(sniffed.url, sniffed.headers, sniffed.pageTitle)
         }
 
-        // Direct video/audio file captured from WebView
-        resolveDirectFile(sniffed.url, sniffed.headers, sniffed.pageTitle, sniffed.pageUrl)
+        // Direct video/audio/any file (ZIP, APK, PDF, ISO, etc.) captured from WebView
+        resolveDirectFile(
+            sniffed.url,
+            sniffed.headers,
+            sniffed.pageTitle,
+            sniffed.pageUrl,
+            isArbitraryFile = sniffed.kind == SniffedKind.DIRECT_FILE
+        )
     }
 
     /**
@@ -92,7 +98,7 @@ object VideoResolver {
             return@withContext resolveWithYtdlp(url, headers, hintTitle)
         }
 
-        // Probe first using MDM's Rust engine to distinguish direct files vs web pages
+        // Probe first using Bailoader's Rust engine to distinguish direct files (ZIP, APK, PDF, MP4, etc.) vs web pages
         if (NativeEngine.isLoaded) {
             val probeJson = NativeEngine.probeUrl(url, EngineJson.headersToJson(headers))
             val probe = EngineJson.parseProbe(probeJson)
@@ -104,7 +110,7 @@ object VideoResolver {
                 val choice = QualityChoice(
                     id = "direct-0",
                     label = "Original File (${ext.uppercase()})",
-                    badge = "MDM Multi-Conn",
+                    badge = "Bailoader Multi-Conn",
                     ext = ext,
                     estimatedBytes = probe.size,
                     approxSize = false,
@@ -117,7 +123,7 @@ object VideoResolver {
                     ResolvedMedia(
                         title = fileName,
                         sourceUrl = probe.finalUrl ?: url,
-                        sourceKindLabel = "Direct Download (Rust Engine)",
+                        sourceKindLabel = "Direct File (Bailoader Rust Engine)",
                         choices = listOf(choice),
                         canDeepLookupWithYtdlp = false
                     )
@@ -142,7 +148,7 @@ object VideoResolver {
                     if (isHlsUrl(videoUrl)) {
                         return@withContext resolveHlsFast(videoUrl, headers, title, url)
                     }
-                    return@withContext resolveDirectFile(videoUrl, headers, title, url)
+                    return@withContext resolveDirectFile(videoUrl, headers, title, url, isArbitraryFile = false)
                 }
             }
         }
@@ -214,7 +220,7 @@ object VideoResolver {
                     durationSecs = duration,
                     isLive = isLive,
                     isDrm = isDrm,
-                    sourceKindLabel = "HLS Stream (MDM Rust Multi-Conn)",
+                    sourceKindLabel = "HLS Stream (Bailoader Rust Engine)",
                     choices = choices,
                     canDeepLookupWithYtdlp = pageUrl != null
                 )
@@ -228,9 +234,10 @@ object VideoResolver {
         url: String,
         headers: Map<String, String>,
         hintTitle: String?,
-        pageUrl: String?
+        pageUrl: String?,
+        isArbitraryFile: Boolean = false
     ): Result<ResolvedMedia> {
-        var fileName = hintTitle?.takeIf { it.isNotBlank() } ?: "video.mp4"
+        var fileName = hintTitle?.takeIf { it.isNotBlank() } ?: if (isArbitraryFile) "download.bin" else "video.mp4"
         var size: Long? = null
         var finalUrl = url
         if (NativeEngine.isLoaded) {
@@ -243,15 +250,22 @@ object VideoResolver {
                 }
             }
         }
-        val ext = finalUrl.substringBefore('?').substringAfterLast('.', "mp4")
+        val ext = fileName.substringAfterLast('.', "")
+            .ifBlank { finalUrl.substringBefore('?').substringAfterLast('.', if (isArbitraryFile) "bin" else "mp4") }
             .lowercase()
-            .takeIf { it.length in 2..5 && it.all(Char::isLetterOrDigit) }
-            ?: "mp4"
+            .takeIf { it.length in 1..6 && it.all(Char::isLetterOrDigit) }
+            ?: if (isArbitraryFile) "bin" else "mp4"
         val isAudio = ext in setOf("mp3", "m4a", "opus", "aac", "ogg", "flac", "wav")
+        val isVideo = ext in setOf("mp4", "mkv", "webm", "m4v", "mov", "avi", "ts")
+        val label = when {
+            isAudio -> "Original Audio (${ext.uppercase()})"
+            isVideo -> "Original Video (${ext.uppercase()})"
+            else -> "Direct File (${ext.uppercase()})"
+        }
         val choice = QualityChoice(
             id = "direct-media",
-            label = if (isAudio) "Original Audio (${ext.uppercase()})" else "Original Video (${ext.uppercase()})",
-            badge = "Direct · Rust",
+            label = label,
+            badge = "Bailoader Multi-Conn",
             ext = ext,
             estimatedBytes = size,
             approxSize = false,
@@ -265,9 +279,9 @@ object VideoResolver {
                 title = fileName,
                 sourceUrl = finalUrl,
                 pageUrl = pageUrl,
-                sourceKindLabel = "Direct Stream (MDM Rust Multi-Conn)",
+                sourceKindLabel = if (isArbitraryFile) "Direct File (Bailoader Multi-Conn)" else "Direct Stream (Bailoader Multi-Conn)",
                 choices = listOf(choice),
-                canDeepLookupWithYtdlp = pageUrl != null
+                canDeepLookupWithYtdlp = !isArbitraryFile && pageUrl != null
             )
         )
     }

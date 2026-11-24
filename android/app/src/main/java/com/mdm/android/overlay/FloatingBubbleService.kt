@@ -339,8 +339,8 @@ class FloatingBubbleService : Service() {
 
     private fun buildNotification() = NotificationCompat.Builder(this, CHANNEL_ID)
         .setSmallIcon(android.R.drawable.stat_sys_download)
-        .setContentTitle("MDM Floating Button Active")
-        .setContentText("Tap the floating bubble over any app to download videos")
+        .setContentTitle("Bailoader Floating Button Active")
+        .setContentText("Tap the floating bubble over any app to download anything")
         .setOngoing(true)
         .setContentIntent(
             PendingIntent.getActivity(

@@ -114,12 +114,19 @@ class MdmUrlWatcherService : AccessibilityService() {
             return withScheme
         }
 
+        private val DIRECT_FILE_EXTS = listOf(
+            ".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi",
+            ".mp3", ".m4a", ".opus", ".flac", ".wav", ".ogg",
+            ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".bz2",
+            ".apk", ".apks", ".xapk", ".pdf", ".epub", ".iso", ".img",
+            ".exe", ".msi", ".dmg", ".deb", ".rpm", ".bin", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"
+        )
+
         internal fun isDownloadablePageOrMedia(url: String): Boolean {
             if (VideoSniffer.detectCanonicalVideoPage(url, "", "") != null) return true
             if (VideoResolver.isHlsUrl(url) || VideoResolver.isDashUrl(url)) return true
             val lower = url.lowercase().substringBefore('?')
-            return lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mkv") ||
-                lower.endsWith(".mp3") || lower.endsWith(".m4a")
+            return DIRECT_FILE_EXTS.any { lower.endsWith(it) }
         }
     }
 }

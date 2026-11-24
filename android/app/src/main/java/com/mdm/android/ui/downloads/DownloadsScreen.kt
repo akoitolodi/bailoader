@@ -113,8 +113,10 @@ fun DownloadsScreen() {
         when (filterTab) {
             1 -> tasks.filter { it.isActive }
             2 -> tasks.filter { it.isVideo }
-            3 -> tasks.filter { it.status == DownloadStatus.DONE }
-            4 -> tasks.filter { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED }
+            3 -> tasks.filter { !it.isVideo && !it.isAudio }
+            4 -> tasks.filter { it.isAudio }
+            5 -> tasks.filter { it.status == DownloadStatus.DONE }
+            6 -> tasks.filter { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED }
             else -> tasks
         }
     }
@@ -148,12 +150,12 @@ fun DownloadsScreen() {
             ) {
                 Column {
                     Text(
-                        text = "Downloads",
+                        text = "Bailoader Downloads",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${tasks.size} total · Saved to Downloads/MDM",
+                        text = "${tasks.size} total · Saved to Downloads/Bailoader",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -186,7 +188,7 @@ fun DownloadsScreen() {
             }
 
             // Filter Chips
-            val labels = listOf("All", "Active", "Videos", "Completed", "Paused")
+            val labels = listOf("All", "Active", "Videos", "Files", "Audio", "Completed", "Paused")
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -222,13 +224,13 @@ fun DownloadsScreen() {
                         )
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = "No downloads yet",
+                            text = "Download anything",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "Tap + to paste a link, browse with the Video Sniffer tab, or Share a video from YouTube / TikTok.",
+                            text = "Tap + to paste any ZIP, APK, PDF, ISO, audio, or video link — or browse privately with Bailoader Browser.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -282,7 +284,7 @@ fun DownloadsScreen() {
             text = {
                 Column {
                     Text(
-                        text = "Paste a direct file link, HLS .m3u8 URL, or video page (YouTube, TikTok, Instagram, Vimeo, etc.).",
+                        text = "Paste ANY link: ZIP, APK, PDF, ISO, MP3, HLS .m3u8, or video page (YouTube, TikTok, Facebook, Instagram, Vimeo, etc.).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

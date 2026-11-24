@@ -261,7 +261,7 @@ private fun QuickCaptureFallbackSheet(
                     Icon(Icons.Rounded.Download, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Quick Video Download",
+                        text = "Bailoader — Download Anything",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -277,7 +277,7 @@ private fun QuickCaptureFallbackSheet(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "In TikTok, YouTube, or Facebook apps: tap Share -> Copy link, then tap the Floating MDM Bubble (or tap Share -> Download with MDM directly!).\nIn Chrome: enable Chrome Auto-Detect in Settings so the bubble turns green automatically.",
+                    text = "Works with ANY link (ZIP, APK, PDF, MP3, MP4, YouTube, TikTok, Facebook).\nIn TikTok/YouTube/Facebook: tap Share -> Copy link then tap the Floating Bubble, or Share -> Download with Bailoader directly!",
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(12.dp)
                 )
