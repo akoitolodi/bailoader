@@ -133,14 +133,19 @@ object VideoSniffer {
                     else -> null
                 }
             }
-            host.endsWith("tiktok.com") && (pathLower.contains("/video/") || pathLower.contains("/t/")) -> pageUrl
+            (host.endsWith("tiktok.com") &&
+                (pathLower.contains("/video/") || pathLower.contains("/t/") || pathLower.startsWith("/v/") ||
+                    host.startsWith("vm.") || host.startsWith("vt."))) -> pageUrl
             host.endsWith("instagram.com") && (pathLower.contains("/reel/") || pathLower.contains("/p/") || pathLower.contains("/tv/")) -> pageUrl
             host.endsWith("vimeo.com") && Regex("/\\d+").containsMatchIn(pathLower) -> pageUrl
             host.endsWith("dailymotion.com") && pathLower.contains("/video/") -> pageUrl
             (host.endsWith("x.com") || host.endsWith("twitter.com")) && pathLower.contains("/status/") -> pageUrl
             host.endsWith("twitch.tv") && (pathLower.contains("/videos/") || pathLower.contains("/clip/")) -> pageUrl
             host.endsWith("reddit.com") && pathLower.contains("/comments/") -> pageUrl
-            host.endsWith("facebook.com") && (pathLower.contains("/watch") || pathLower.contains("/reel/") || pathLower.contains("/videos/")) -> pageUrl
+            host == "fb.watch" && path.length > 2 -> pageUrl
+            host.endsWith("facebook.com") &&
+                (pathLower.contains("/watch") || pathLower.contains("/reel/") || pathLower.contains("/videos/") ||
+                    pathLower.contains("/share/v/") || pathLower.contains("/share/r/")) -> pageUrl
             host.endsWith("soundcloud.com") && pathLower.trim('/').count { it == '/' } >= 1 -> pageUrl
             else -> null
         }

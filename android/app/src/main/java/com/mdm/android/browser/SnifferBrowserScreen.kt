@@ -100,10 +100,10 @@ private data class QuickBookmark(val name: String, val subtitle: String, val url
 
 private val QUICK_BOOKMARKS = listOf(
     QuickBookmark("YouTube", "1080p / 4K / MP3", "https://m.youtube.com"),
+    QuickBookmark("TikTok", "Auto-Detect Clips", "https://www.tiktok.com"),
+    QuickBookmark("Facebook", "Reels & Watch", "https://m.facebook.com/watch"),
     QuickBookmark("Vimeo", "HD & HLS Streams", "https://vimeo.com"),
     QuickBookmark("Dailymotion", "Multi-Res Video", "https://www.dailymotion.com"),
-    QuickBookmark("Archive.org", "Direct MP4 & Files", "https://archive.org/details/movies"),
-    QuickBookmark("SoundCloud", "Audio Streams", "https://soundcloud.com"),
     QuickBookmark("HLS Test Player", "Test Auto-Detect", "https://hlsjs.video-dev.org/demo/")
 )
 
