@@ -1,8 +1,10 @@
 package com.mdm.android
 
+import com.mdm.android.browser.BrowserNavigation
 import com.mdm.android.browser.VideoSniffer
 import com.mdm.android.engine.DownloadKind
 import com.mdm.android.engine.EngineJson
+import com.mdm.android.engine.FileNameResolver
 import com.mdm.android.engine.FormatUtils
 import com.mdm.android.engine.SniffedKind
 import com.mdm.android.engine.VideoResolver
@@ -13,6 +15,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.file.Files
+import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class MdmUnitTests {
 
@@ -538,6 +546,267 @@ class MdmUnitTests {
         val err404 = VideoResolver.formatUserError("ERROR: Unable to download webpage: HTTP Error 404: Not Found")
         assertTrue(err404.contains("404"))
         assertFalse(err404.contains("has been removed", ignoreCase = true))
+    }
+
+    @Test
+    fun contentDispositionAndUrlFileNameResolutionAvoidsBin() {
+        assertEquals("modpack.zip", FileNameResolver.parseContentDisposition("attachment; filename=\"modpack.zip\""))
+        assertEquals("my pack.zip", FileNameResolver.parseContentDisposition("attachment; filename=my pack.zip; size=42"))
+        assertEquals(
+            "naïve pack.zip",
+            FileNameResolver.parseContentDisposition("attachment; filename=\"fallback.zip\"; filename*=UTF-8''na%C3%AFve%20pack.zip")
+        )
+        assertEquals(
+            "报告 v5.pdf",
+            FileNameResolver.parseContentDisposition("attachment; filename=\"=?UTF-8?B?5oql5ZGKIHY1LnBkZg==?=\"")
+        )
+        assertEquals(
+            "s3_bundle.7z",
+            FileNameResolver.extractFileNameFromUrl(
+                "https://cdn.example.com/obj/98471?response-content-disposition=attachment%3B%20filename%3D%22s3_bundle.7z%22&X-Amz-Signature=abc"
+            )
+        )
+        assertEquals(
+            "pack.7z",
+            FileNameResolver.extractFileNameFromUrl("https://host.example/dl.php?file=pack.7z&token=xyz")
+        )
+
+        // Generic opaque & HTML MIME types must NEVER produce `.bin`
+        assertNull(FileNameResolver.extensionFromMimeType("application/octet-stream"))
+        assertNull(FileNameResolver.extensionFromMimeType("binary/octet-stream"))
+        assertNull(FileNameResolver.extensionFromMimeType("application/force-download"))
+        assertNull(FileNameResolver.extensionFromMimeType("text/html; charset=utf-8"))
+
+        // Concrete archive / package / document MIME mappings
+        assertEquals("zip", FileNameResolver.extensionFromMimeType("application/x-zip-compressed"))
+        assertEquals("rar", FileNameResolver.extensionFromMimeType("application/vnd.rar"))
+        assertEquals("7z", FileNameResolver.extensionFromMimeType("application/x-7z-compressed"))
+        assertEquals("apk", FileNameResolver.extensionFromMimeType("application/vnd.android.package-archive"))
+
+        // Opaque URL + application/octet-stream never defaults to `.bin`
+        val unresolved = FileNameResolver.resolveBestFileName(
+            url = "https://example.com/download.php?id=99",
+            contentDisposition = null,
+            mimeType = "application/octet-stream",
+            fallbackTitle = "Nightly Build"
+        )
+        assertEquals("Nightly Build", unresolved.fileName)
+        assertNull(unresolved.ext)
+        assertFalse(unresolved.isAuthoritative)
+
+        // Opaque URL + application/zip resolves cleanly to `.zip`
+        val resolvedZip = FileNameResolver.resolveBestFileName(
+            url = "https://example.com/download.php?id=99",
+            contentDisposition = null,
+            mimeType = "application/zip",
+            fallbackTitle = "Nightly Build"
+        )
+        assertEquals("Nightly Build.zip", resolvedZip.fileName)
+        assertEquals("zip", resolvedZip.ext)
+        assertTrue(resolvedZip.isAuthoritative)
+    }
+
+    @Test
+    fun magicByteAndZipContainerSniffingFixesBinDownloads() {
+        val tempDir = Files.createTempDirectory("bailoader_sniff_test").toFile()
+        try {
+            fun makeZip(vararg entries: Pair<String, ByteArray>): File {
+                val f = File(tempDir, "zip_${System.nanoTime()}.dat")
+                ZipOutputStream(f.outputStream()).use { zos ->
+                    for ((name, data) in entries) {
+                        zos.putNextEntry(ZipEntry(name))
+                        zos.write(data)
+                        zos.closeEntry()
+                    }
+                }
+                return f
+            }
+
+            fun makeRaw(bytes: ByteArray): File {
+                val f = File(tempDir, "raw_${System.nanoTime()}.dat")
+                f.writeBytes(bytes)
+                return f
+            }
+
+            val zipFile = makeZip("readme.txt" to "hello".toByteArray())
+            val apkFile = makeZip("classes.dex" to ByteArray(32), "AndroidManifest.xml" to ByteArray(16))
+            val docxFile = makeZip("[Content_Types].xml" to "<Types/>".toByteArray(), "word/document.xml" to "<w:document/>".toByteArray())
+            val rarFile = makeRaw(byteArrayOf(0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, 0x00))
+            val sevenZFile = makeRaw(byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C, 0x00, 0x04))
+            val xzFile = makeRaw(byteArrayOf(0xFD.toByte(), 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00))
+            val bz2File = makeRaw(byteArrayOf(0x42, 0x5A, 0x68, 0x39, 0x31, 0x41))
+            val zstFile = makeRaw(byteArrayOf(0x28, 0xB5.toByte(), 0x2F, 0xFD.toByte(), 0x00))
+            val pdfFile = makeRaw("%PDF-1.7\n1 0 obj".toByteArray())
+            val pngFile = makeRaw(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00))
+            val jpgFile = makeRaw(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()))
+            val gifFile = makeRaw("GIF89a\u0001\u0000".toByteArray())
+            val webpFile = makeRaw("RIFF\u0020\u0000\u0000\u0000WEBP".toByteArray())
+            val mp4File = makeRaw(byteArrayOf(0x00, 0x00, 0x00, 0x18) + "ftypisom\u0000\u0000\u0002\u0000".toByteArray())
+            val mp3File = makeRaw("ID3\u0004\u0000\u0000\u0000".toByteArray())
+            val mkvFile = makeRaw(byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()) + "matroska".toByteArray())
+            val torrentFile = makeRaw("d8:announce20:http://tracker.local".toByteArray())
+            val htmlFile = makeRaw("<!doctype html><html><body>Error</body></html>".toByteArray())
+            val unknownBinFile = makeRaw(byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0xBE.toByte(), 0xEF.toByte(), 0x01, 0x02, 0x03, 0x04))
+
+            val gzPlainBytes = ByteArrayOutputStream().apply {
+                GZIPOutputStream(this).use { it.write("plain text inside gzip".toByteArray()) }
+            }.toByteArray()
+            val gzFile = makeRaw(gzPlainBytes)
+
+            val tarBytes = ByteArray(512).apply {
+                "ustar".toByteArray().copyInto(this, destinationOffset = 257)
+            }
+            val tarGzBytes = ByteArrayOutputStream().apply {
+                GZIPOutputStream(this).use { it.write(tarBytes) }
+            }.toByteArray()
+            val tarGzFile = makeRaw(tarGzBytes)
+
+            assertEquals("downloadfile.zip", FileNameResolver.finalizeDirectFileName("downloadfile.bin", zipFile))
+            assertEquals("downloadfile.apk", FileNameResolver.finalizeDirectFileName("downloadfile.bin", apkFile))
+            assertEquals("downloadfile.docx", FileNameResolver.finalizeDirectFileName("downloadfile.bin", docxFile))
+            assertEquals("bundle.apk", FileNameResolver.finalizeDirectFileName("bundle.zip", apkFile, recheckSniffedContainer = true))
+            assertEquals("explicit.zip", FileNameResolver.finalizeDirectFileName("explicit.zip", apkFile, recheckSniffedContainer = false))
+            assertEquals("pack.rar", FileNameResolver.finalizeDirectFileName("pack.bin", rarFile))
+            assertEquals("987654.7z", FileNameResolver.finalizeDirectFileName("987654", sevenZFile))
+            assertEquals("archive.gz", FileNameResolver.finalizeDirectFileName("archive.bin", gzFile))
+            assertEquals("archive.tar.gz", FileNameResolver.finalizeDirectFileName("archive.bin", tarGzFile))
+            assertEquals("kernel.xz", FileNameResolver.finalizeDirectFileName("kernel.bin", xzFile))
+            assertEquals("backup.bz2", FileNameResolver.finalizeDirectFileName("backup.bin", bz2File))
+            assertEquals("data.zst", FileNameResolver.finalizeDirectFileName("data.bin", zstFile))
+            assertEquals("dl.pdf", FileNameResolver.finalizeDirectFileName("dl.php", pdfFile))
+            assertEquals("photo.png", FileNameResolver.finalizeDirectFileName("photo.bin", pngFile))
+            assertEquals("photo.jpg", FileNameResolver.finalizeDirectFileName("photo.bin", jpgFile))
+            assertEquals("anim.gif", FileNameResolver.finalizeDirectFileName("anim.bin", gifFile))
+            assertEquals("img.webp", FileNameResolver.finalizeDirectFileName("img.bin", webpFile))
+            assertEquals("clip.mp4", FileNameResolver.finalizeDirectFileName("clip.bin", mp4File))
+            assertEquals("song.mp3", FileNameResolver.finalizeDirectFileName("song.bin", mp3File))
+            assertEquals("movie.mkv", FileNameResolver.finalizeDirectFileName("movie.bin", mkvFile))
+            assertEquals("ubuntu.torrent", FileNameResolver.finalizeDirectFileName("ubuntu.bin", torrentFile))
+            assertEquals("page.bin", FileNameResolver.finalizeDirectFileName("page.bin", htmlFile))
+            assertEquals("firmware.bin", FileNameResolver.finalizeDirectFileName("firmware.bin", unknownBinFile))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sanitizeFileNamePreservesLongAndLongExtNames() {
+        val longName = "${"a".repeat(120)}.zip"
+        val sanitizedLong = FormatUtils.sanitizeFileName(longName, "bin")
+        assertTrue("Long filename must keep .zip extension: $sanitizedLong", sanitizedLong.endsWith(".zip"))
+        assertFalse(sanitizedLong.endsWith(".bin"))
+
+        assertEquals("linux.torrent", FormatUtils.sanitizeFileName("linux.torrent", "bin"))
+        assertEquals("world.mcpack", FormatUtils.sanitizeFileName("world.mcpack", "bin"))
+        assertEquals("notes.sqlite3", FormatUtils.sanitizeFileName("notes.sqlite3", "bin"))
+        assertEquals("App v1.2.apk", FormatUtils.sanitizeFileName("App v1.2", "apk"))
+        assertEquals("my_archive", FormatUtils.sanitizeFileName("my_archive", ""))
+    }
+
+    @Test
+    fun browserBackNavigationActsLikeRealBrowser() {
+        // 1. Priority order: Fullscreen > FindBar > AddressFocus
+        assertEquals(
+            BrowserNavigation.BackAction.ExitFullscreen,
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = true, findBarOpen = true, addressFocused = true, showHome = false,
+                historyUrls = listOf("https://a.com", "https://b.com"), currentHistoryIndex = 1,
+                webViewCanGoBack = true, hasPendingNavigation = true, hasCommittedPage = true,
+                openerTabId = "parent", openerExists = true
+            )
+        )
+        assertEquals(
+            BrowserNavigation.BackAction.CloseFindBar,
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = false, findBarOpen = true, addressFocused = true, showHome = false,
+                historyUrls = listOf("https://a.com"), currentHistoryIndex = 0,
+                webViewCanGoBack = true, hasPendingNavigation = false, hasCommittedPage = true,
+                openerTabId = null, openerExists = false
+            )
+        )
+        assertEquals(
+            BrowserNavigation.BackAction.ClearAddressFocus,
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = false, findBarOpen = false, addressFocused = true, showHome = false,
+                historyUrls = listOf("https://a.com"), currentHistoryIndex = 0,
+                webViewCanGoBack = true, hasPendingNavigation = false, hasCommittedPage = true,
+                openerTabId = null, openerExists = false
+            )
+        )
+
+        // 2. Navigates back in web history instead of jumping to Homepage
+        assertEquals(
+            BrowserNavigation.BackAction.GoBackInWebView(1),
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = false, findBarOpen = false, addressFocused = false, showHome = false,
+                historyUrls = listOf("https://a.com", "https://a.com/page2"), currentHistoryIndex = 1,
+                webViewCanGoBack = true, hasPendingNavigation = false, hasCommittedPage = true,
+                openerTabId = null, openerExists = false
+            )
+        )
+
+        // 3. Skips `about:blank` placeholder entries when stepping backwards
+        assertEquals(
+            2,
+            BrowserNavigation.resolveBackStep(
+                listOf("https://a.com", "about:blank", "https://a.com/final"),
+                currentIndex = 2
+            )
+        )
+        assertNull(BrowserNavigation.resolveBackStep(listOf("about:blank", "https://a.com"), currentIndex = 1))
+
+        // 4. Respects SPA pushState (`webViewCanGoBack = true`) even if snapshot history lags
+        assertEquals(
+            BrowserNavigation.BackAction.GoBackInWebView(1),
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = false, findBarOpen = false, addressFocused = false, showHome = false,
+                historyUrls = listOf("https://app.example/feed"), currentHistoryIndex = 0,
+                webViewCanGoBack = true, hasPendingNavigation = false, hasCommittedPage = true,
+                openerTabId = null, openerExists = false
+            )
+        )
+
+        // 5. Cancels pending slow load on an already-committed single page before leaving page
+        assertEquals(
+            BrowserNavigation.BackAction.StopPendingLoad,
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = false, findBarOpen = false, addressFocused = false, showHome = false,
+                historyUrls = listOf("https://a.com"), currentHistoryIndex = 0,
+                webViewCanGoBack = false, hasPendingNavigation = true, hasCommittedPage = true,
+                openerTabId = null, openerExists = false
+            )
+        )
+
+        // 6. Closes child tab back to parent tab when opened via link/window
+        assertEquals(
+            BrowserNavigation.BackAction.CloseChildTab("tab-parent"),
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = false, findBarOpen = false, addressFocused = false, showHome = false,
+                historyUrls = listOf("https://child.example"), currentHistoryIndex = 0,
+                webViewCanGoBack = false, hasPendingNavigation = false, hasCommittedPage = true,
+                openerTabId = "tab-parent", openerExists = true
+            )
+        )
+
+        // 7. Returns to Homepage ONLY when at root of a non-child tab
+        assertEquals(
+            BrowserNavigation.BackAction.ReturnToHome,
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = false, findBarOpen = false, addressFocused = false, showHome = false,
+                historyUrls = listOf("https://a.com"), currentHistoryIndex = 0,
+                webViewCanGoBack = false, hasPendingNavigation = false, hasCommittedPage = true,
+                openerTabId = null, openerExists = false
+            )
+        )
+        assertEquals(
+            BrowserNavigation.BackAction.ReturnToHome,
+            BrowserNavigation.decideBackAction(
+                fullscreenOpen = false, findBarOpen = false, addressFocused = false, showHome = false,
+                historyUrls = listOf("https://child.example"), currentHistoryIndex = 0,
+                webViewCanGoBack = false, hasPendingNavigation = false, hasCommittedPage = true,
+                openerTabId = "closed-parent", openerExists = false
+            )
+        )
     }
 
     private fun setField(target: Any, name: String, value: Any?) {

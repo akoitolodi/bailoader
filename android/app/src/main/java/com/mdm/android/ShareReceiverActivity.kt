@@ -124,7 +124,7 @@ class ShareReceiverActivity : ComponentActivity() {
                             )
                             Toast.makeText(
                                 this@ShareReceiverActivity,
-                                "Downloading ${choice.height?.let { "${it}p" } ?: choice.ext.uppercase()} in background...",
+                                "Downloading ${choice.height?.let { "${it}p" } ?: choice.ext.takeIf { it.isNotBlank() }?.uppercase() ?: "File"} in background...",
                                 Toast.LENGTH_SHORT
                             ).show()
                             finish()

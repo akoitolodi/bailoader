@@ -53,6 +53,7 @@ data class DownloadTaskItem(
     val publicPath: String? = null,
     val mimeType: String = "application/octet-stream",
     val qualityLabel: String? = null,
+    val fromByteSniff: Boolean = false,
     val error: String? = null,
     val overrideProgress: Float? = null,
     val createdAt: Long = System.currentTimeMillis()
@@ -101,6 +102,7 @@ data class QualityChoice(
     val audioStreamUrl: String? = null,
     val ytdlpFormatSelector: String? = null,
     val withoutCookies: Boolean = false,
+    val fromByteSniff: Boolean = false,
     val headers: Map<String, String> = emptyMap()
 )
 
@@ -125,6 +127,8 @@ data class SniffedMedia(
     val kind: SniffedKind,
     val headers: Map<String, String>,
     val contentLength: Long? = null,
+    val contentDisposition: String? = null,
+    val suggestedFileName: String? = null,
     val detectedAt: Long = System.currentTimeMillis()
 )
 
@@ -279,12 +283,21 @@ object FormatUtils {
             .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
+        val (rawStem, rawExt) = FileNameResolver.splitStemAndExtension(cleaned)
+        val stem = rawStem
             .take(100)
+            .trimEnd('.', ' ')
             .ifBlank { "download_${System.currentTimeMillis() / 1000}" }
-        return if (cleaned.contains('.') && cleaned.substringAfterLast('.').length in 1..5) {
-            cleaned
-        } else {
-            "$cleaned.$fallbackExt"
+        val cleanFallback = fallbackExt.trim().trimStart('.').lowercase()
+        val finalExt = when {
+            rawExt != null && (
+                !FileNameResolver.isGenericOrPlaceholderExtension(rawExt) ||
+                    cleanFallback.isEmpty() ||
+                    (rawExt == "bin" && cleanFallback == "bin")
+                ) -> rawExt
+            cleanFallback.isNotEmpty() -> cleanFallback
+            else -> return stem
         }
+        return "$stem.$finalExt"
     }
 }

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -108,6 +109,10 @@ private fun MdmMainShell(
 ) {
     val tasks by DownloadRepository.tasks.collectAsState()
     val activeCount = tasks.count { it.isActive }
+
+    BackHandler(enabled = selectedTab != 0) {
+        onSelectTab(0)
+    }
 
     Scaffold(
         bottomBar = {

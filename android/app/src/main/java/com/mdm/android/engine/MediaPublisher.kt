@@ -13,6 +13,7 @@ import java.io.FileInputStream
 
 data class PublishedFile(
     val uri: String,
+    val fileName: String,
     val displayPath: String,
     val mimeType: String
 )
@@ -30,27 +31,50 @@ object MediaPublisher {
     }
 
     fun guessMimeType(fileName: String): String {
-        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val ext = FileNameResolver.extractValidExtension(fileName)
+            ?: fileName.substringAfterLast('.', "").lowercase()
         return when (ext) {
             "mp4", "m4v" -> "video/mp4"
             "mkv" -> "video/x-matroska"
             "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
             "ts" -> "video/mp2t"
             "mp3" -> "audio/mpeg"
             "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg" -> "audio/ogg"
             "opus" -> "audio/opus"
             "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "svg" -> "image/svg+xml"
             "apk", "apks", "xapk" -> "application/vnd.android.package-archive"
             "zip" -> "application/zip"
             "rar" -> "application/vnd.rar"
             "7z" -> "application/x-7z-compressed"
             "tar" -> "application/x-tar"
-            "gz", "tgz" -> "application/gzip"
-            "xz" -> "application/x-xz"
+            "gz", "tgz", "tar.gz" -> "application/gzip"
+            "xz", "tar.xz" -> "application/x-xz"
+            "bz2", "tar.bz2" -> "application/x-bzip2"
+            "zst", "tar.zst" -> "application/zstd"
             "pdf" -> "application/pdf"
             "epub" -> "application/epub+zip"
+            "doc" -> "application/msword"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xls" -> "application/vnd.ms-excel"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "txt" -> "text/plain"
+            "json" -> "application/json"
+            "csv" -> "text/csv"
+            "torrent" -> "application/x-bittorrent"
             "iso", "img", "bin", "exe", "dmg" -> "application/octet-stream"
-            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            else -> runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull()
                 ?: "application/octet-stream"
         }
     }
@@ -63,9 +87,19 @@ object MediaPublisher {
         val mime = guessMimeType(desiredFileName)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
+            val ext = FileNameResolver.extractValidExtension(desiredFileName)
+                ?: desiredFileName.substringAfterLast('.', "").lowercase()
+            val platformMime = if (ext.isNotEmpty() && desiredFileName.contains('.')) {
+                runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull()
+            } else null
+
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, desiredFileName)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
+                // Only pass MIME_TYPE when Android natively recognizes the extension; passing
+                // application/octet-stream or unmapped types makes MediaProvider append `.bin`.
+                if (!platformMime.isNullOrBlank() && platformMime != "application/octet-stream") {
+                    put(MediaStore.Downloads.MIME_TYPE, platformMime)
+                }
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Bailoader")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
@@ -82,9 +116,15 @@ object MediaPublisher {
                     }
                     resolver.update(uri, doneValues, null, null)
                     sourceFile.delete()
+                    val actualName = runCatching {
+                        resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+                        }
+                    }.getOrNull() ?: desiredFileName
                     return PublishedFile(
                         uri = uri.toString(),
-                        displayPath = "Downloads/Bailoader/$desiredFileName",
+                        fileName = actualName,
+                        displayPath = "Downloads/Bailoader/$actualName",
                         mimeType = mime
                     )
                 } catch (e: Exception) {
@@ -102,10 +142,9 @@ object MediaPublisher {
         if (!destDir.exists()) destDir.mkdirs()
         var target = File(destDir, desiredFileName)
         var counter = 1
-        val stem = desiredFileName.substringBeforeLast('.', desiredFileName)
-        val ext = desiredFileName.substringAfterLast('.', "")
+        val (stem, ext) = FileNameResolver.splitStemAndExtension(desiredFileName)
         while (target.exists()) {
-            val suffix = if (ext.isNotEmpty()) " ($counter).$ext" else " ($counter)"
+            val suffix = if (!ext.isNullOrEmpty()) " ($counter).$ext" else " ($counter)"
             target = File(destDir, "$stem$suffix")
             counter++
         }
@@ -120,6 +159,7 @@ object MediaPublisher {
         )
         return PublishedFile(
             uri = contentUri.toString(),
+            fileName = target.name,
             displayPath = "Downloads/Bailoader/${target.name}",
             mimeType = mime
         )

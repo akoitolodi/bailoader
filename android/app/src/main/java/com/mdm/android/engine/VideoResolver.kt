@@ -47,10 +47,11 @@ object VideoResolver {
     )
 
     private val DIRECT_FILE_EXTS = setOf(
-        "zip", "rar", "7z", "tar", "gz", "tgz", "xz", "bz2",
-        "apk", "apks", "xapk", "pdf", "epub", "iso", "img",
-        "exe", "msi", "dmg", "deb", "rpm", "bin",
-        "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "zip", "rar", "7z", "tar", "gz", "tgz", "xz", "bz2", "zst", "cab",
+        "apk", "apks", "xapk", "jar", "pdf", "epub", "iso", "img",
+        "exe", "msi", "dmg", "deb", "rpm", "bin", "torrent",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "txt",
+        "jpg", "jpeg", "png", "webp", "gif", "svg",
         "mp4", "mkv", "webm", "mov", "m4v", "avi",
         "mp3", "m4a", "opus", "flac", "wav", "ogg"
     )
@@ -243,7 +244,10 @@ object VideoResolver {
             pageUrl = sniffed.pageUrl,
             isArbitraryFile = isArbitraryFile,
             knownSize = sniffed.contentLength,
-            verifyStreamReachable = !isArbitraryFile && sniffed.contentLength == null && hasDistinctWatchPage
+            verifyStreamReachable = !isArbitraryFile && sniffed.contentLength == null && hasDistinctWatchPage,
+            contentDisposition = sniffed.contentDisposition,
+            mimeType = sniffed.mimeType,
+            suggestedFileName = sniffed.suggestedFileName
         )
         if (directRes.isSuccess) return directRes
 
@@ -265,7 +269,10 @@ object VideoResolver {
             pageUrl = sniffed.pageUrl,
             isArbitraryFile = isArbitraryFile,
             knownSize = sniffed.contentLength,
-            verifyStreamReachable = false
+            verifyStreamReachable = false,
+            contentDisposition = sniffed.contentDisposition,
+            mimeType = sniffed.mimeType,
+            suggestedFileName = sniffed.suggestedFileName
         )
     }
 
@@ -313,28 +320,48 @@ object VideoResolver {
             val probeJson = NativeEngine.probeUrl(url, EngineJson.headersToJson(headers))
             val probe = EngineJson.parseProbe(probeJson)
             if (probe.ok && !probe.webPage) {
-                val fileName = probe.fileName?.ifBlank { null }
-                    ?: FormatUtils.sanitizeFileName(hintTitle ?: "download")
-                val ext = fileName.substringAfterLast('.', "bin").lowercase()
-                val isAudio = ext in setOf("mp3", "m4a", "opus", "flac", "aac", "ogg", "wav")
-                val choice = QualityChoice(
-                    id = "direct-0",
-                    label = "Original File (${ext.uppercase()})",
-                    badge = "Bailoader Multi-Conn",
-                    ext = ext,
-                    estimatedBytes = probe.size,
-                    approxSize = false,
-                    isAudioOnly = isAudio,
-                    downloadKind = DownloadKind.DIRECT,
-                    streamUrl = probe.finalUrl ?: url,
-                    headers = headers
+                var finalUrl = probe.finalUrl ?: url
+                var size = probe.size?.takeIf { it > 0L }
+                var resolvedName = FileNameResolver.resolveBestFileName(
+                    url = finalUrl,
+                    contentDisposition = null,
+                    mimeType = null,
+                    fallbackTitle = probe.fileName?.ifBlank { null } ?: hintTitle
                 )
-                val resolved = ResolvedMedia(
-                    title = fileName,
-                    sourceUrl = probe.finalUrl ?: url,
+                if (!probe.fileName.isNullOrBlank() &&
+                    probe.fileName != "videoplayback" &&
+                    !FileNameResolver.needsTypeResolution(probe.fileName)
+                ) {
+                    val pExt = FileNameResolver.extractValidExtension(probe.fileName)
+                    resolvedName = ResolvedFileName(probe.fileName, pExt, isAuthoritative = true)
+                } else if (!resolvedName.isAuthoritative || FileNameResolver.needsTypeResolution(resolvedName.fileName)) {
+                    val httpProbe = FileNameResolver.probeHttpFile(finalUrl, headers)
+                    if (httpProbe != null) {
+                        finalUrl = httpProbe.finalUrl
+                        if (size == null && httpProbe.contentLength != null && httpProbe.contentLength > 0L) {
+                            size = httpProbe.contentLength
+                        }
+                        val sniffedExt = FileNameResolver.sniffExtensionFromBytes(httpProbe.headBytes)
+                        resolvedName = FileNameResolver.resolveBestFileName(
+                            url = httpProbe.finalUrl,
+                            contentDisposition = httpProbe.contentDisposition,
+                            mimeType = httpProbe.contentType,
+                            fallbackTitle = probe.fileName?.ifBlank { null } ?: hintTitle,
+                            sniffedExt = sniffedExt
+                        )
+                    }
+                }
+                val resolved = buildDirectResolvedMedia(
+                    finalUrl = finalUrl,
+                    headers = headers,
+                    fileName = resolvedName.fileName,
+                    ext = resolvedName.ext.orEmpty(),
+                    fromByteSniff = resolvedName.fromByteSniff,
+                    size = size,
+                    pageUrl = null,
+                    isArbitraryFile = true,
                     sourceKindLabel = "Direct File (Bailoader Rust Engine)",
-                    choices = listOf(choice),
-                    canDeepLookupWithYtdlp = false
+                    choiceId = "direct-0"
                 )
                 putCached(key, resolved)
                 return@withContext Result.success(resolved)
@@ -453,14 +480,34 @@ object VideoResolver {
         pageUrl: String?,
         isArbitraryFile: Boolean = false,
         knownSize: Long? = null,
-        verifyStreamReachable: Boolean = false
+        verifyStreamReachable: Boolean = false,
+        contentDisposition: String? = null,
+        mimeType: String? = null,
+        suggestedFileName: String? = null
     ): Result<ResolvedMedia> {
-        var fileName = hintTitle?.takeIf { it.isNotBlank() } ?: if (isArbitraryFile) "download.bin" else "video.mp4"
+        val initial = FileNameResolver.resolveBestFileName(
+            url = url,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+            fallbackTitle = suggestedFileName ?: hintTitle
+        )
+        var fileName = if (initial.isAuthoritative || initial.ext != null || isArbitraryFile) {
+            initial.fileName
+        } else {
+            hintTitle?.takeIf { it.isNotBlank() } ?: "video.mp4"
+        }
+        var resolvedExt = initial.ext ?: if (isArbitraryFile) null else (FileNameResolver.extractValidExtension(fileName) ?: "mp4")
+        var isAuthoritative = initial.isAuthoritative
+        var fromByteSniff = initial.fromByteSniff
         var size: Long? = knownSize?.takeIf { it > 0L }
         var finalUrl = url
-        // Fast-path: if WebView.setDownloadListener already gave us filename + Content-Length,
-        // skip the redundant HTTP HEAD probe so the Download panel opens in 0ms!
-        val needsProbe = verifyStreamReachable || size == null || hintTitle.isNullOrBlank()
+
+        // Fast-path: if WebView.setDownloadListener already gave an authoritative filename + Content-Length,
+        // skip the redundant network probe so the Download panel opens in 0ms!
+        val needsProbe = verifyStreamReachable ||
+            size == null ||
+            !isAuthoritative ||
+            FileNameResolver.needsTypeResolution(fileName)
         if (needsProbe && NativeEngine.isLoaded) {
             val probe = EngineJson.parseProbe(NativeEngine.probeUrl(url, EngineJson.headersToJson(headers)))
             if (!probe.ok || probe.webPage) {
@@ -473,24 +520,79 @@ object VideoResolver {
                 finalUrl = probe.finalUrl ?: url
                 if (probe.size != null && probe.size > 0L) size = probe.size
                 if (!probe.fileName.isNullOrBlank() && probe.fileName != "videoplayback") {
-                    fileName = probe.fileName
+                    val probeExt = FileNameResolver.extractValidExtension(probe.fileName)
+                    if ((probeExt != null && !FileNameResolver.isGenericOrPlaceholderExtension(probeExt)) || !isAuthoritative) {
+                        fileName = probe.fileName
+                        resolvedExt = probeExt
+                        isAuthoritative = probeExt != null && !FileNameResolver.isGenericOrPlaceholderExtension(probeExt)
+                        fromByteSniff = false
+                    }
                 }
             }
         }
-        val ext = fileName.substringAfterLast('.', "")
-            .ifBlank { finalUrl.substringBefore('?').substringAfterLast('.', if (isArbitraryFile) "bin" else "mp4") }
-            .lowercase()
-            .takeIf { it.length in 1..6 && it.all(Char::isLetterOrDigit) }
-            ?: if (isArbitraryFile) "bin" else "mp4"
+
+        // For arbitrary files whose extension is still missing or generic/`.bin` (e.g. `application/octet-stream`),
+        // fetch a 4 KB range to inspect final Content-Disposition, Content-Type, and magic bytes.
+        if (isArbitraryFile && (!isAuthoritative || FileNameResolver.needsTypeResolution(fileName))) {
+            val httpProbe = FileNameResolver.probeHttpFile(finalUrl, headers)
+            if (httpProbe != null) {
+                finalUrl = httpProbe.finalUrl
+                if (size == null && httpProbe.contentLength != null && httpProbe.contentLength > 0L) {
+                    size = httpProbe.contentLength
+                }
+                val sniffedExt = FileNameResolver.sniffExtensionFromBytes(httpProbe.headBytes)
+                val resolved = FileNameResolver.resolveBestFileName(
+                    url = httpProbe.finalUrl,
+                    contentDisposition = httpProbe.contentDisposition ?: contentDisposition,
+                    mimeType = httpProbe.contentType ?: mimeType,
+                    fallbackTitle = suggestedFileName ?: hintTitle,
+                    sniffedExt = sniffedExt
+                )
+                fileName = resolved.fileName
+                resolvedExt = resolved.ext
+                fromByteSniff = resolved.fromByteSniff
+            }
+        }
+
+        val ext = (resolvedExt ?: FileNameResolver.extractValidExtension(fileName) ?: if (isArbitraryFile) "" else "mp4").lowercase()
+        return Result.success(
+            buildDirectResolvedMedia(
+                finalUrl = finalUrl,
+                headers = headers,
+                fileName = fileName,
+                ext = ext,
+                fromByteSniff = fromByteSniff,
+                size = size,
+                pageUrl = pageUrl,
+                isArbitraryFile = isArbitraryFile,
+                sourceKindLabel = if (isArbitraryFile) "Direct File (Bailoader Multi-Conn)" else "Direct Stream (Bailoader Multi-Conn)",
+                choiceId = "direct-media"
+            )
+        )
+    }
+
+    private fun buildDirectResolvedMedia(
+        finalUrl: String,
+        headers: Map<String, String>,
+        fileName: String,
+        ext: String,
+        fromByteSniff: Boolean,
+        size: Long?,
+        pageUrl: String?,
+        isArbitraryFile: Boolean,
+        sourceKindLabel: String,
+        choiceId: String
+    ): ResolvedMedia {
         val isAudio = ext in setOf("mp3", "m4a", "opus", "aac", "ogg", "flac", "wav")
         val isVideo = ext in setOf("mp4", "mkv", "webm", "m4v", "mov", "avi", "ts")
         val label = when {
             isAudio -> "Original Audio (${ext.uppercase()})"
             isVideo -> "Original Video (${ext.uppercase()})"
-            else -> "Direct File (${ext.uppercase()})"
+            ext.isNotBlank() -> "Direct File (${ext.uppercase()})"
+            else -> "Direct File (Auto-Detect)"
         }
         val choice = QualityChoice(
-            id = "direct-media",
+            id = choiceId,
             label = label,
             badge = "Bailoader Multi-Conn",
             ext = ext,
@@ -499,17 +601,16 @@ object VideoResolver {
             isAudioOnly = isAudio,
             downloadKind = DownloadKind.DIRECT,
             streamUrl = finalUrl,
+            fromByteSniff = fromByteSniff,
             headers = headers
         )
-        return Result.success(
-            ResolvedMedia(
-                title = fileName,
-                sourceUrl = finalUrl,
-                pageUrl = pageUrl,
-                sourceKindLabel = if (isArbitraryFile) "Direct File (Bailoader Multi-Conn)" else "Direct Stream (Bailoader Multi-Conn)",
-                choices = listOf(choice),
-                canDeepLookupWithYtdlp = !isArbitraryFile && pageUrl != null
-            )
+        return ResolvedMedia(
+            title = fileName,
+            sourceUrl = finalUrl,
+            pageUrl = pageUrl,
+            sourceKindLabel = sourceKindLabel,
+            choices = listOf(choice),
+            canDeepLookupWithYtdlp = !isArbitraryFile && pageUrl != null
         )
     }
 

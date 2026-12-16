@@ -443,7 +443,7 @@ fun QualityPickerContent(
             Text(
                 text = if (picked != null) {
                     val sz = picked.estimatedBytes?.let { " · ${if (picked.approxSize) "~" else ""}${FormatUtils.bytes(it)}" } ?: ""
-                    "Download ${picked.height?.let { "${it}p" } ?: picked.ext.uppercase()}$sz"
+                    "Download ${picked.height?.let { "${it}p" } ?: picked.ext.takeIf { it.isNotBlank() }?.uppercase() ?: "File"}$sz"
                 } else {
                     "Download Now"
                 },

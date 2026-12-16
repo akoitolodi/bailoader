@@ -127,7 +127,8 @@ object DownloadRepository {
             totalBytes = choice.estimatedBytes,
             maxConnections = maxConnections.coerceIn(1, 32),
             mimeType = MediaPublisher.guessMimeType(fileName),
-            qualityLabel = choice.label
+            qualityLabel = choice.label,
+            fromByteSniff = choice.fromByteSniff
         )
 
         _tasks.update { listOf(task) + it }
@@ -576,6 +577,13 @@ object DownloadRepository {
 
                 var fileToPublish = stagingFile
                 var finalName = if (task.kind == DownloadKind.DIRECT) stagingFile.name else task.fileName
+                if (task.kind == DownloadKind.DIRECT) {
+                    finalName = FileNameResolver.finalizeDirectFileName(
+                        currentName = finalName,
+                        stagedFile = fileToPublish,
+                        recheckSniffedContainer = task.fromByteSniff
+                    )
+                }
 
                 // Remux HLS MPEG-TS (+ optional audio track) into clean faststart MP4 via bundled FFmpeg
                 if (task.kind == DownloadKind.HLS) {
@@ -612,6 +620,7 @@ object DownloadRepository {
                 }
 
                 val published = MediaPublisher.publishToDownloads(appContext, fileToPublish, finalName)
+                finalName = published.fileName
                 if (NativeEngine.isLoaded) {
                     NativeEngine.removeDownload(task.id)
                 }
@@ -731,6 +740,7 @@ object DownloadRepository {
                         put("publicPath", t.publicPath ?: JSONObject.NULL)
                         put("mimeType", t.mimeType)
                         put("qualityLabel", t.qualityLabel ?: JSONObject.NULL)
+                        put("fromByteSniff", t.fromByteSniff)
                         put("error", t.error ?: JSONObject.NULL)
                         put("createdAt", t.createdAt)
                     }
@@ -791,6 +801,7 @@ object DownloadRepository {
                             publicPath = o.optString("publicPath").takeIf { !o.isNull("publicPath") && it.isNotBlank() },
                             mimeType = o.optString("mimeType", "application/octet-stream"),
                             qualityLabel = o.optString("qualityLabel").takeIf { !o.isNull("qualityLabel") && it.isNotBlank() },
+                            fromByteSniff = o.optBoolean("fromByteSniff", false),
                             error = o.optString("error").takeIf { !o.isNull("error") && it.isNotBlank() },
                             createdAt = o.optLong("createdAt", System.currentTimeMillis())
                         )

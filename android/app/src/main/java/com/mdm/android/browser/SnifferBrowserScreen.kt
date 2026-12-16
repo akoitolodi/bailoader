@@ -15,7 +15,6 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
-import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -124,6 +123,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mdm.android.R
 import com.mdm.android.engine.DownloadRepository
+import com.mdm.android.engine.FileNameResolver
 import com.mdm.android.engine.ResolvedMedia
 import com.mdm.android.engine.SniffedKind
 import com.mdm.android.engine.SniffedMedia
@@ -152,7 +152,8 @@ private const val DESKTOP_UA =
 
 internal class BrowserTabState(
     val id: String = UUID.randomUUID().toString(),
-    val isIncognito: Boolean = false
+    val isIncognito: Boolean = false,
+    val openerTabId: String? = null
 ) {
     var showHome by mutableStateOf(true)
     var addressText by mutableStateOf("")
@@ -162,6 +163,9 @@ internal class BrowserTabState(
     var isLoading by mutableStateOf(false)
     var canGoBack by mutableStateOf(false)
     var canGoForward by mutableStateOf(false)
+    var hasCommittedPage by mutableStateOf(false)
+    var pendingNavigationUrl by mutableStateOf<String?>(null)
+    var canReturnFromHome by mutableStateOf(false)
     var desktopMode by mutableStateOf(false)
     var blockedCount by mutableIntStateOf(0)
     val blockedDomains = mutableStateListOf<String>()
@@ -182,7 +186,8 @@ internal interface BrowserUiCallbacks {
     fun openQualityPicker(media: SniffedMedia, forceYtdlp: Boolean = false)
     fun onShowFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?)
     fun onHideFullscreen()
-    fun onOpenInNewTab(url: String, incognito: Boolean)
+    fun onOpenInNewTab(url: String, incognito: Boolean, openerTabId: String? = null)
+    fun onCloseEmptyDownloadTab(tabId: String)
     fun onLongPressTarget(target: LongPressTarget)
 }
 
@@ -392,6 +397,22 @@ fun SnifferBrowserScreen(
         return upgraded
     }
 
+    fun syncNavState(tab: BrowserTabState, view: WebView?) {
+        if (view == null) {
+            tab.canGoBack = false
+            tab.canGoForward = false
+            return
+        }
+        val list = view.copyBackForwardList()
+        val urls = buildList(list.size) {
+            for (i in 0 until list.size) {
+                add(list.getItemAtIndex(i)?.url.orEmpty())
+            }
+        }
+        tab.canGoBack = BrowserNavigation.resolveBackStep(urls, list.currentIndex) != null || view.canGoBack()
+        tab.canGoForward = view.canGoForward()
+    }
+
     fun buildWebViewForTab(tab: BrowserTabState): WebView {
         tab.webView?.let { return it }
         val defaultUa = VideoSniffer.cleanUserAgent(WebSettings.getDefaultUserAgent(context))
@@ -530,6 +551,7 @@ fun SnifferBrowserScreen(
                         }
                         tab.canGoBack = canGoBack()
                         tab.canGoForward = canGoForward()
+                        syncNavState(tab, this@apply)
                         if (changed) {
                             tab.detectedMedia.clear()
                             tab.autoPoppedForUrl = null
@@ -592,9 +614,9 @@ fun SnifferBrowserScreen(
                                 }
                                 BrowserStore.incrementBlocked()
                             } else if (targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true)) {
-                                BrowserSession.callbacks?.onOpenInNewTab(targetUrl, tab.isIncognito)
+                                BrowserSession.callbacks?.onOpenInNewTab(targetUrl, tab.isIncognito, tab.id)
                             }
-                            temp.destroy()
+                            temp.post { temp.destroy() }
                         }
 
                         override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
@@ -604,7 +626,9 @@ fun SnifferBrowserScreen(
                         }
 
                         override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
-                            if (!url.isNullOrBlank()) routeUrl(url)
+                            if (!url.isNullOrBlank() && !url.equals("about:blank", ignoreCase = true)) {
+                                routeUrl(url)
+                            }
                         }
                     }
                     transport.webView = temp
@@ -635,11 +659,39 @@ fun SnifferBrowserScreen(
                         maybeUpgradeSafe(tab, raw, cfg),
                         cfg
                     )
-                    if (cleaned != raw && request.isForMainFrame) {
+                    if (!request.isRedirect && cleaned != raw && request.isForMainFrame) {
                         view?.loadUrl(cleaned)
                         return true
                     }
                     return false
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    syncNavState(tab, view)
+                    if (!url.isNullOrBlank() && !url.equals("about:blank", ignoreCase = true)) {
+                        tab.hasCommittedPage = true
+                        tab.pendingNavigationUrl = null
+                        tab.canReturnFromHome = false
+                        if (tab.isIncognito && url.startsWith("http", true)) {
+                            BrowserSession.incognitoVisitedUrls.add(url)
+                        }
+                        val changed = !VideoSniffer.samePageIgnoringFragment(tab.url, url)
+                        tab.url = url
+                        tab.vUrl = url
+                        if (BrowserSession.callbacks?.isAddressFocused != true) {
+                            tab.addressText = url
+                        }
+                        if (changed) {
+                            tab.detectedMedia.clear()
+                            tab.autoPoppedForUrl = null
+                            BrowserStore.recordHistory(tab.title, url, tab.isIncognito)
+                            val ua = if (tab.vDesktop) DESKTOP_UA else defaultUa
+                            VideoSniffer.detectCanonicalVideoPage(url, tab.vTitle, ua)?.let {
+                                addDetected(tab, it, allowPrefetch = true)
+                            }
+                        }
+                    }
                 }
 
                 override fun onReceivedError(
@@ -649,6 +701,7 @@ fun SnifferBrowserScreen(
                 ) {
                     super.onReceivedError(view, request, error)
                     if (request?.isForMainFrame == true) {
+                        tab.pendingNavigationUrl = null
                         val failedUrl = request.url?.toString().orEmpty()
                         val host = BailoaderShields.extractHost(failedUrl)
                         if (failedUrl.startsWith("https://", true) && host != null && host == tab.lastUpgradedHost) {
@@ -665,6 +718,7 @@ fun SnifferBrowserScreen(
                     error: SslError?
                 ) {
                     handler?.cancel()
+                    tab.pendingNavigationUrl = null
                     val failedUrl = error?.url.orEmpty()
                     val host = BailoaderShields.extractHost(failedUrl)
                     if (failedUrl.startsWith("https://", true) && host != null && host == tab.lastUpgradedHost) {
@@ -676,11 +730,14 @@ fun SnifferBrowserScreen(
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
-                    if (url != null) {
+                    if (url != null && !url.equals("about:blank", ignoreCase = true)) {
                         if (tab.isIncognito && url.startsWith("http", true)) {
                             BrowserSession.incognitoVisitedUrls.add(url)
                         }
                         val changed = !VideoSniffer.samePageIgnoringFragment(tab.url, url)
+                        if (tab.hasCommittedPage && changed) {
+                            tab.pendingNavigationUrl = url
+                        }
                         tab.url = url
                         tab.vUrl = url
                         if (BrowserSession.callbacks?.isAddressFocused != true) {
@@ -702,15 +759,18 @@ fun SnifferBrowserScreen(
                             addDetected(tab, it, allowPrefetch = false)
                         }
                     }
-                    tab.canGoBack = view?.canGoBack() == true
-                    tab.canGoForward = view?.canGoForward() == true
+                    syncNavState(tab, view)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     tab.isLoading = false
-                    tab.canGoBack = view?.canGoBack() == true
-                    tab.canGoForward = view?.canGoForward() == true
+                    if (!url.isNullOrBlank() && !url.equals("about:blank", ignoreCase = true)) {
+                        tab.hasCommittedPage = true
+                        tab.canReturnFromHome = false
+                    }
+                    tab.pendingNavigationUrl = null
+                    syncNavState(tab, view)
 
                     // Inject Brave-style Bailoader Shields (cosmetic ad/cookie-banner hider + GPC + anti-popup)
                     val shieldsJs = BailoaderShields.buildInjectionScript(
@@ -784,26 +844,39 @@ fun SnifferBrowserScreen(
             // Catch ANY downloadable file click (ZIP, APK, PDF, RAR, 7Z, ISO, MP4, MP3, etc.) straight into Bailoader!
             setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
                 val headers = VideoSniffer.buildHeaders(url, tab.vUrl, emptyMap(), userAgent)
-                val guessedName = runCatching {
-                    URLUtil.guessFileName(url, contentDisposition, mimetype)
-                }.getOrNull().orEmpty()
-                val isVideoMime = mimetype?.startsWith("video/", true) == true
-                val isAudioMime = mimetype?.startsWith("audio/", true) == true
+                val resolvedName = FileNameResolver.resolveBestFileName(
+                    url = url,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimetype,
+                    fallbackTitle = null
+                )
+                val ext = resolvedName.ext.orEmpty()
+                val isVideo = mimetype?.startsWith("video/", true) == true ||
+                    ext in setOf("mp4", "mkv", "webm", "m4v", "mov", "avi", "ts")
+                val isAudio = mimetype?.startsWith("audio/", true) == true ||
+                    ext in setOf("mp3", "m4a", "opus", "aac", "ogg", "flac", "wav")
                 val kind = when {
-                    isVideoMime -> SniffedKind.DIRECT_VIDEO
-                    isAudioMime -> SniffedKind.DIRECT_AUDIO
+                    isVideo -> SniffedKind.DIRECT_VIDEO
+                    isAudio -> SniffedKind.DIRECT_AUDIO
                     else -> SniffedKind.DIRECT_FILE
                 }
                 val direct = SniffedMedia(
                     url = url,
                     pageUrl = tab.vUrl,
-                    pageTitle = guessedName.ifBlank { tab.vTitle },
+                    pageTitle = resolvedName.fileName,
                     mimeType = mimetype ?: "application/octet-stream",
                     kind = kind,
                     headers = headers,
-                    contentLength = contentLength.takeIf { it > 0L }
+                    contentLength = contentLength.takeIf { it > 0L },
+                    contentDisposition = contentDisposition,
+                    suggestedFileName = resolvedName.fileName.takeIf { resolvedName.isAuthoritative || resolvedName.ext != null }
                 )
-                BrowserSession.callbacks?.openQualityPicker(direct)
+                post {
+                    BrowserSession.callbacks?.openQualityPicker(direct)
+                    if (tab.openerTabId != null && !tab.hasCommittedPage) {
+                        BrowserSession.callbacks?.onCloseEmptyDownloadTab(tab.id)
+                    }
+                }
             }
         }
         tab.webView = wv
@@ -822,7 +895,27 @@ fun SnifferBrowserScreen(
             maybeUpgradeSafe(tab, rawTarget, shieldConfig),
             shieldConfig
         )
+        if (tab.showHome && tab.webView != null) {
+            tab.webView?.apply {
+                (parent as? ViewGroup)?.removeView(this)
+                if (tab.isIncognito) {
+                    clearCache(true)
+                    clearHistory()
+                    clearFormData()
+                }
+                destroy()
+            }
+            tab.webView = null
+            tab.hasCommittedPage = false
+            tab.canReturnFromHome = false
+            tab.pendingNavigationUrl = null
+            tab.canGoBack = false
+            tab.canGoForward = false
+        } else {
+            tab.webView?.onResume()
+        }
         tab.showHome = false
+        tab.canReturnFromHome = false
         tab.addressText = target
         tab.url = target
         tab.vUrl = target
@@ -834,8 +927,8 @@ fun SnifferBrowserScreen(
         focusManager.clearFocus()
     }
 
-    fun createNewTab(incognito: Boolean): BrowserTabState {
-        val t = BrowserTabState(isIncognito = incognito)
+    fun createNewTab(incognito: Boolean, openerTabId: String? = null): BrowserTabState {
+        val t = BrowserTabState(isIncognito = incognito, openerTabId = openerTabId)
         tabs.add(t)
         BrowserSession.activeTabId = t.id
         return t
@@ -865,9 +958,24 @@ fun SnifferBrowserScreen(
                 fullscreenCallback = null
                 fullscreenView = null
             }
-            override fun onOpenInNewTab(url: String, incognito: Boolean) {
-                val created = createNewTab(incognito)
+            override fun onOpenInNewTab(url: String, incognito: Boolean, openerTabId: String?) {
+                val created = createNewTab(incognito, openerTabId)
                 navigateTab(created, url)
+            }
+            override fun onCloseEmptyDownloadTab(tabId: String) {
+                val target = tabs.firstOrNull { it.id == tabId } ?: return
+                if (target.openerTabId != null && !target.hasCommittedPage) {
+                    val opener = target.openerTabId
+                    target.webView?.apply {
+                        (parent as? ViewGroup)?.removeView(this)
+                        destroy()
+                    }
+                    target.webView = null
+                    tabs.remove(target)
+                    if (BrowserSession.activeTabId == tabId && tabs.any { it.id == opener }) {
+                        BrowserSession.activeTabId = opener
+                    }
+                }
             }
             override fun onLongPressTarget(target: LongPressTarget) {
                 longPressTarget = target
@@ -878,6 +986,7 @@ fun SnifferBrowserScreen(
     fun closeTab(id: String) {
         val target = tabs.firstOrNull { it.id == id } ?: return
         val wasIncognito = target.isIncognito
+        val openerId = target.openerTabId
         target.webView?.apply {
             (parent as? ViewGroup)?.removeView(this)
             if (wasIncognito) {
@@ -900,7 +1009,11 @@ fun SnifferBrowserScreen(
             tabs.add(fresh)
             BrowserSession.activeTabId = fresh.id
         } else if (BrowserSession.activeTabId == id) {
-            BrowserSession.activeTabId = tabs.last().id
+            BrowserSession.activeTabId = if (openerId != null && tabs.any { it.id == openerId }) {
+                openerId
+            } else {
+                tabs.last().id
+            }
         }
     }
 
@@ -927,6 +1040,98 @@ fun SnifferBrowserScreen(
         Toast.makeText(context, "Closed all Incognito tabs & cleared data", Toast.LENGTH_SHORT).show()
     }
 
+    fun handleTabBack() {
+        val wv = activeTab.webView
+        val (historyUrls, currentIndex) = if (wv != null) {
+            val list = wv.copyBackForwardList()
+            val urls = buildList(list.size) {
+                for (i in 0 until list.size) {
+                    add(list.getItemAtIndex(i)?.url.orEmpty())
+                }
+            }
+            urls to list.currentIndex
+        } else {
+            emptyList<String>() to -1
+        }
+        val action = BrowserNavigation.decideBackAction(
+            fullscreenOpen = fullscreenView != null,
+            findBarOpen = showFindBar,
+            addressFocused = isAddressFocused,
+            showHome = activeTab.showHome,
+            historyUrls = historyUrls,
+            currentHistoryIndex = currentIndex,
+            webViewCanGoBack = wv?.canGoBack() == true,
+            hasPendingNavigation = activeTab.pendingNavigationUrl != null || (activeTab.isLoading && activeTab.hasCommittedPage),
+            hasCommittedPage = activeTab.hasCommittedPage,
+            openerTabId = activeTab.openerTabId,
+            openerExists = activeTab.openerTabId?.let { oid -> tabs.any { it.id == oid } } == true
+        )
+        when (action) {
+            BrowserNavigation.BackAction.ExitFullscreen -> {
+                fullscreenCallback?.onCustomViewHidden()
+                fullscreenCallback = null
+                fullscreenView = null
+            }
+            BrowserNavigation.BackAction.CloseFindBar -> {
+                showFindBar = false
+                findQuery = ""
+                wv?.clearMatches()
+            }
+            BrowserNavigation.BackAction.ClearAddressFocus -> {
+                focusManager.clearFocus()
+                activeTab.addressText = if (activeTab.showHome) "" else activeTab.url
+            }
+            is BrowserNavigation.BackAction.GoBackInWebView -> {
+                activeTab.pendingNavigationUrl = null
+                if (action.steps > 1 && wv?.canGoBackOrForward(-action.steps) == true) {
+                    wv.goBackOrForward(-action.steps)
+                } else {
+                    wv?.goBack()
+                }
+                syncNavState(activeTab, wv)
+            }
+            BrowserNavigation.BackAction.StopPendingLoad -> {
+                wv?.stopLoading()
+                activeTab.isLoading = false
+                activeTab.pendingNavigationUrl = null
+                val committed = wv?.url?.takeIf { it.isNotBlank() && !it.equals("about:blank", ignoreCase = true) }
+                if (committed != null) {
+                    activeTab.url = committed
+                    activeTab.vUrl = committed
+                    activeTab.addressText = committed
+                }
+                syncNavState(activeTab, wv)
+            }
+            is BrowserNavigation.BackAction.CloseChildTab -> {
+                closeTab(activeTab.id)
+            }
+            BrowserNavigation.BackAction.ReturnToHome -> {
+                wv?.onPause()
+                activeTab.showHome = true
+                activeTab.canReturnFromHome = wv != null
+                activeTab.addressText = ""
+                activeTab.isLoading = false
+                activeTab.pendingNavigationUrl = null
+                activeTab.detectedMedia.clear()
+            }
+            BrowserNavigation.BackAction.PassThrough -> Unit
+        }
+    }
+
+    fun handleTabForward() {
+        val wv = activeTab.webView
+        if (activeTab.showHome && activeTab.canReturnFromHome && wv != null) {
+            wv.onResume()
+            activeTab.showHome = false
+            activeTab.canReturnFromHome = false
+            activeTab.addressText = activeTab.url
+            syncNavState(activeTab, wv)
+        } else if (wv?.canGoForward() == true) {
+            wv.goForward()
+            syncNavState(activeTab, wv)
+        }
+    }
+
     LaunchedEffect(pendingOpenUrl) {
         if (!pendingOpenUrl.isNullOrBlank()) {
             navigateTab(activeTab, pendingOpenUrl)
@@ -934,29 +1139,14 @@ fun SnifferBrowserScreen(
         }
     }
 
-    BackHandler(enabled = fullscreenView != null || !activeTab.showHome || showFindBar) {
-        when {
-            fullscreenView != null -> {
-                fullscreenCallback?.onCustomViewHidden()
-                fullscreenCallback = null
-                fullscreenView = null
-            }
-            showFindBar -> {
-                showFindBar = false
-                findQuery = ""
-                activeTab.webView?.clearMatches()
-            }
-            activeTab.webView?.canGoBack() == true -> activeTab.webView?.goBack()
-            else -> {
-                activeTab.showHome = true
-                activeTab.detectedMedia.clear()
-            }
-        }
+    BackHandler(enabled = fullscreenView != null || showFindBar || isAddressFocused || !activeTab.showHome) {
+        handleTabBack()
     }
 
     LaunchedEffect(activeTab.id, shieldConfig) {
         showFindBar = false
         findQuery = ""
+        syncNavState(activeTab, activeTab.webView)
         activeTab.webView?.let { wv ->
             applyCookiePolicy(wv, activeTab.isIncognito, shieldConfig, BailoaderShields.extractHost(activeTab.url))
         }
@@ -994,6 +1184,19 @@ fun SnifferBrowserScreen(
                             .padding(horizontal = 6.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (!activeTab.showHome) {
+                            IconButton(
+                                onClick = { handleTabBack() },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = "Back",
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
                         // Address Bar Pill
                         Row(
                             modifier = Modifier
@@ -1145,18 +1348,19 @@ fun SnifferBrowserScreen(
                                     IconButton(
                                         onClick = {
                                             showMenu = false
-                                            if (activeTab.webView?.canGoBack() == true) activeTab.webView?.goBack()
+                                            handleTabBack()
                                         },
-                                        enabled = !activeTab.showHome && activeTab.canGoBack
+                                        enabled = !activeTab.showHome
                                     ) {
                                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                                     }
                                     IconButton(
                                         onClick = {
                                             showMenu = false
-                                            if (activeTab.webView?.canGoForward() == true) activeTab.webView?.goForward()
+                                            handleTabForward()
                                         },
-                                        enabled = !activeTab.showHome && activeTab.canGoForward
+                                        enabled = (!activeTab.showHome && activeTab.canGoForward) ||
+                                            (activeTab.showHome && activeTab.canReturnFromHome)
                                     ) {
                                         Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward")
                                     }
@@ -1302,7 +1506,10 @@ fun SnifferBrowserScreen(
                                     leadingIcon = { Icon(Icons.Rounded.Home, contentDescription = null) },
                                     onClick = {
                                         showMenu = false
+                                        activeTab.webView?.onPause()
+                                        activeTab.canReturnFromHome = activeTab.webView != null
                                         activeTab.showHome = true
+                                        activeTab.addressText = ""
                                     }
                                 )
                             }
@@ -1664,19 +1871,23 @@ fun SnifferBrowserScreen(
                     VideoSniffer.detectCanonicalVideoPage(targetUrl, activeTab.title, ua) != null -> SniffedKind.VIDEO_PAGE
                     else -> SniffedKind.DIRECT_FILE
                 }
+                val urlName = if (kind == SniffedKind.DIRECT_FILE) {
+                    FileNameResolver.extractFileNameFromUrl(targetUrl)
+                } else null
                 openQualityPicker(
                     SniffedMedia(
                         url = targetUrl,
                         pageUrl = if (kind == SniffedKind.VIDEO_PAGE) targetUrl else activeTab.url,
-                        pageTitle = activeTab.title,
+                        pageTitle = if (kind == SniffedKind.DIRECT_FILE) urlName.orEmpty() else activeTab.title,
                         mimeType = if (isImg) "image/*" else "application/octet-stream",
                         kind = kind,
-                        headers = headers
+                        headers = headers,
+                        suggestedFileName = urlName
                     )
                 )
             },
             onOpenNewTab = { targetUrl, incognito ->
-                val created = createNewTab(incognito)
+                val created = createNewTab(incognito, openerTabId = activeTab.id)
                 navigateTab(created, targetUrl)
             },
             onCopyUrl = { targetUrl ->
