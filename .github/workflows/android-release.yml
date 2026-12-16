@@ -88,11 +88,13 @@ jobs:
             echo "MDM_KEYSTORE_BASE64 secret not set; falling back to default debug keystore."
           fi
 
-      - name: Run Android unit tests & assemble release APKs
+      - name: Run Android unit tests
         working-directory: android
-        run: |
-          ./gradlew :app:testDebugUnitTest --no-daemon
-          ./gradlew :app:assembleRelease --no-daemon
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Assemble release APKs
+        working-directory: android
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
       - name: Prepare release assets
         run: |

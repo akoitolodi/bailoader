@@ -29,20 +29,16 @@ android {
         }
     }
 
+    val releaseKsPath = System.getenv("MDM_KEYSTORE_PATH")
+    val hasReleaseKeystore = !releaseKsPath.isNullOrBlank() && file(releaseKsPath).exists()
+
     signingConfigs {
-        create("release") {
-            val ksPath = System.getenv("MDM_KEYSTORE_PATH")
-            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
-                storeFile = file(ksPath)
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKsPath!!)
                 storePassword = System.getenv("MDM_KEYSTORE_PASS")
                 keyAlias = System.getenv("MDM_KEY_ALIAS")
                 keyPassword = System.getenv("MDM_KEY_PASS")
-            } else {
-                val debugCfg = signingConfigs.getByName("debug")
-                storeFile = debugCfg.storeFile
-                storePassword = debugCfg.storePassword
-                keyAlias = debugCfg.keyAlias
-                keyPassword = debugCfg.keyPassword
             }
         }
     }
@@ -50,7 +46,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
