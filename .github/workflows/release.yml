@@ -15,7 +15,10 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*"
+      - "!v*-bailoader.*"
+      - "!v*-android.*"
   workflow_dispatch:
 
 # Read-only for every job; a job that needs more says so in its own block (publish).

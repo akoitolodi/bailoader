@@ -3,13 +3,14 @@ name: Release Android APK
 on:
   push:
     tags:
+      - 'v*-bailoader.*'
       - 'v*-android.*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.5.2-android.1)'
+        description: 'Release tag name (e.g. v0.5.2-bailoader.8)'
         required: true
-        default: 'v0.5.2-android.1'
+        default: 'v0.5.2-bailoader.8'
 
 permissions:
   contents: write
@@ -41,19 +42,51 @@ jobs:
         with:
           targets: aarch64-linux-android,x86_64-linux-android
 
-      - name: Install libclang for bindgen
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      - name: Install build dependencies (cmake, libclang)
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
 
       - name: Run Rust unit & E2E tests
         run: cargo test -p mdm-android-bridge
 
-      - name: Install Android NDK 28
+      - name: Ensure Android NDK 28 & SDK licenses
         run: |
-          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          set +o pipefail
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          NDK_DIR="${ANDROID_HOME}/ndk/28.2.13676358"
+          if [[ ! -d "$NDK_DIR" ]]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          fi
+          set -o pipefail
+          if [[ -d "$NDK_DIR" ]]; then
+            echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          elif [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+            echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "$GITHUB_ENV"
+          else
+            echo "ERROR: Android NDK not found" >&2
+            exit 1
+          fi
 
       - name: Build Rust native libraries (arm64-v8a, x86_64)
         run: ./android/build-rust.sh
+
+      - name: Configure optional release keystore
+        env:
+          MDM_KEYSTORE_BASE64: ${{ secrets.MDM_KEYSTORE_BASE64 }}
+          MDM_KEYSTORE_PASS: ${{ secrets.MDM_KEYSTORE_PASS }}
+          MDM_KEY_ALIAS: ${{ secrets.MDM_KEY_ALIAS }}
+          MDM_KEY_PASS: ${{ secrets.MDM_KEY_PASS }}
+        run: |
+          if [[ -n "${MDM_KEYSTORE_BASE64}" ]]; then
+            KS_FILE="${RUNNER_TEMP}/bailoader-release.jks"
+            printf '%s' "${MDM_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KS_FILE}"
+            echo "MDM_KEYSTORE_PATH=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "MDM_KEYSTORE_PASS=${MDM_KEYSTORE_PASS}" >> "$GITHUB_ENV"
+            echo "MDM_KEY_ALIAS=${MDM_KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "MDM_KEY_PASS=${MDM_KEY_PASS}" >> "$GITHUB_ENV"
+            echo "Configured release signing keystore from repository secrets."
+          else
+            echo "MDM_KEYSTORE_BASE64 secret not set; falling back to default debug keystore."
+          fi
 
       - name: Run Android unit tests & assemble release APKs
         working-directory: android
@@ -65,8 +98,8 @@ jobs:
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           mkdir -p release-assets
-          cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk "release-assets/MDM-Mobile-${TAG}-arm64-v8a.apk"
-          cp android/app/build/outputs/apk/release/app-x86_64-release.apk "release-assets/MDM-Mobile-${TAG}-x86_64.apk"
+          cp android/app/build/outputs/apk/release/app-arm64-v8a-release.apk "release-assets/Bailoader-${TAG}-arm64-v8a.apk"
+          cp android/app/build/outputs/apk/release/app-x86_64-release.apk "release-assets/Bailoader-${TAG}-x86_64.apk"
           (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
           ls -lh release-assets
 
@@ -75,28 +108,31 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          sed 's/^          //' <<EOF > release-assets/NOTES.md
-          ## MDM Mobile (Mister Download Manager for Android)
+          mkdir -p release-assets
+          sed -e 's/^          //' -e "s/__TAG__/${TAG}/g" <<'EOF' > release-assets/NOTES.md
+          ## Bailoader — Download anything (`__TAG__`)
 
-          ### Which APK should I install?
-          - **\`MDM-Mobile-${TAG}-arm64-v8a.apk\` (~67 MB)** — **Download this one for almost all modern Android phones** (Samsung, Pixel, Xiaomi, OnePlus, OPPO, Vivo, etc.).
-          - **\`MDM-Mobile-${TAG}-x86_64.apk\` (~70 MB)** — For Android x86_64 emulators / ChromeOS / x86 tablets.
+          ### How to Download & Install (Android Phones)
+          1. Scroll down to **Assets** and tap **`Bailoader-__TAG__-arm64-v8a.apk`** (~70 MB).
+          2. Open the downloaded `.apk` file and tap **Allow** when Android asks to **Install unknown apps** for your browser/files app.
+          3. If **Google Play Protect** shows a prompt because this APK is downloaded outside the Play Store, tap **More details** -> **Install anyway**.
+          4. Open **Bailoader** and allow notification/storage permissions so background downloads work smoothly.
 
-          ### Features
-          - **Built-in Video Sniffer Browser**: Auto-detects playing videos (\`.m3u8\` HLS, \`.mpd\` DASH, \`.mp4\`/\`.webm\`, YouTube, TikTok, Vimeo, Instagram, X, Dailymotion, Twitch) with a floating **Download Video** pill, resolution picker, ad blocker, and Mobile/Desktop mode.
-          - **One-Tap Share Overlay**: Tap **Share -> Download with MDM** from YouTube, TikTok, Instagram, X, or Chrome to pick resolutions (\`2160p\`, \`1080p\`, \`720p\`, \`480p\`, or \`Audio MP3/M4A\`) right over the app.
-          - **Real MDM Rust Engine (\`libmdm_android.so\`)**: 1–32 parallel connections, dynamic segment splitting, IDM-style multi-segment progress bar, \`.mdmstate\` pause/resume, global speed limit, and parallel HLS segment downloading with AES-128 decryption + lossless FFmpeg MP4 remuxing.
-          - **Background Service & Public Downloads**: Runs in a Foreground Service with live speed notifications and saves finished files to \`Downloads/MDM/\`.
+          ### Which file should I pick?
+          - **`Bailoader-__TAG__-arm64-v8a.apk`** — **Download this for almost all modern Android phones** (Samsung, Infinix, Tecno, Xiaomi/Redmi/POCO, OPPO, Vivo, Realme, Pixel, OnePlus, etc.).
+          - **`Bailoader-__TAG__-x86_64.apk`** — Only for Android x86_64 emulators, ChromeOS, or x86 tablets.
 
-          ### How to Install on Your Android Phone
-          1. Open this release on your phone and download **\`MDM-Mobile-${TAG}-arm64-v8a.apk\`**.
-          2. Tap the APK and allow **Install unknown apps** if Android prompts you.
-          3. Open **MDM Mobile** and allow notifications for background download progress.
+          ### What's New & Key Features
+          - **Real-Browser Back Navigation**: Tapping Back in an active tab navigates back through web/SPA history, cancels loading or address input, and closes popup (`target="_blank"`) tabs back to the previous tab instead of jumping straight to the Homepage.
+          - **Automatic Real File Types (No More `.bin`)**: Parses `Content-Disposition` (RFC 6266/8187/2047), download query parameters, 4 KB HTTP Range probes, and magic-byte/ZIP-container signatures so `.zip`, `.apk`, `.rar`, `.7z`, `.pdf`, media, and office files save with their real extension automatically.
+          - **Multi-Tab Incognito Browser & Shields**: Built-in ad/tracker/popunder shields, per-tab browsing, and auto-detecting video sniffer (`.m3u8` HLS, `.mpd` DASH, `.mp4`/`.webm`).
+          - **Share-to-Bailoader Overlay & Fast Engine**: Multi-connection Rust engine (`libmdm_android.so`) with pause/resume, speed limits, and lossless FFmpeg muxing saving straight to `Downloads/Bailoader/`.
           EOF
           gh release delete "$TAG" --yes 2>/dev/null || true
           gh release create "$TAG" \
             --target "${{ github.sha }}" \
-            --title "MDM Mobile ${TAG} (Android)" \
+            --title "Bailoader ${TAG} (Android)" \
+            --latest \
             --notes-file release-assets/NOTES.md \
             release-assets/*.apk \
             release-assets/SHA256SUMS.txt
