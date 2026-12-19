@@ -3,13 +3,45 @@ package com.mdm.android.engine
 import android.content.Context
 import android.util.Log
 import java.io.File
+import java.io.FileInputStream
 
 /**
  * Invokes the FFmpeg binary bundled by `youtubedl-android:ffmpeg` to losslessly remux
- * HLS `.ts` streams or merge separate high-resolution video + audio streams into `.mp4`.
+ * HLS `.ts` / fMP4 / local `.m3u8` streams or merge separate high-resolution video + audio streams into `.mp4`.
  */
 object FfmpegMuxer {
     private const val TAG = "FfmpegMuxer"
+
+    private enum class InputFormat {
+        LOCAL_M3U8,
+        FMP4,
+        MPEG_TS,
+        OTHER
+    }
+
+    private fun detectInputFormat(file: File): InputFormat {
+        if (file.name.endsWith(".m3u8", ignoreCase = true)) {
+            return InputFormat.LOCAL_M3U8
+        }
+        val head = runCatching {
+            FileInputStream(file).use { input ->
+                val buf = ByteArray(16)
+                val n = input.read(buf)
+                if (n > 0) buf.copyOf(n) else ByteArray(0)
+            }
+        }.getOrNull() ?: return InputFormat.OTHER
+
+        if (head.size >= 8) {
+            val box = String(head, 4, 4, Charsets.ISO_8859_1)
+            if (box == "ftyp" || box == "moof" || box == "styp" || box == "sidx") {
+                return InputFormat.FMP4
+            }
+        }
+        if (head.isNotEmpty() && (head[0].toInt() and 0xFF) == 0x47) {
+            return InputFormat.MPEG_TS
+        }
+        return InputFormat.OTHER
+    }
 
     private fun findFfmpegBinary(context: Context): Pair<File, String>? {
         val nativeLibDir = File(context.applicationInfo.nativeLibraryDir)
@@ -35,9 +67,17 @@ object FfmpegMuxer {
         return executable to ldPaths
     }
 
+    private fun appendInputArgs(args: MutableList<String>, file: File, fmt: InputFormat) {
+        args += listOf("-fflags", "+genpts+igndts+discardcorrupt", "-err_detect", "ignore_err")
+        if (fmt == InputFormat.LOCAL_M3U8) {
+            args += listOf("-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto,data")
+        }
+        args += listOf("-i", file.absolutePath)
+    }
+
     /**
      * Losslessly muxes [videoInput] (and optional [audioInput]) into [outputMp4].
-     * Returns true on success.
+     * Handles MPEG-TS, fMP4, and local `.m3u8` (discontinuity / `#EXT-X-MAP`) inputs cleanly.
      */
     fun remuxToMp4(
         context: Context,
@@ -51,43 +91,56 @@ object FfmpegMuxer {
             return false
         }
         val (bin, ldPath) = found
+        val hasAudioFile = audioInput != null && audioInput.exists()
+        val videoFmt = detectInputFormat(videoInput)
+        val audioFmt = if (hasAudioFile) detectInputFormat(audioInput!!) else InputFormat.OTHER
 
-        // First attempt: stream copy with faststart (+ aac_adtstoasc for HLS MPEG-TS -> MP4)
-        val primaryArgs = mutableListOf(
-            bin.absolutePath,
-            "-y",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-i", videoInput.absolutePath
-        )
-        if (audioInput != null && audioInput.exists()) {
-            primaryArgs += listOf("-i", audioInput.absolutePath)
-        }
-        primaryArgs += listOf("-c", "copy")
-        if (isHlsTransportStream) {
-            primaryArgs += listOf("-bsf:a", "aac_adtstoasc")
-        }
-        primaryArgs += listOf("-movflags", "+faststart", outputMp4.absolutePath)
+        // Only apply aac_adtstoasc for actual MPEG-TS inputs; never on fMP4 where AAC is already ASC.
+        val useAdtsFilter = isHlsTransportStream &&
+            videoFmt != InputFormat.FMP4 &&
+            (!hasAudioFile || audioFmt != InputFormat.FMP4) &&
+            videoFmt != InputFormat.LOCAL_M3U8
 
-        if (runProcess(primaryArgs, ldPath) && outputMp4.exists() && outputMp4.length() > 0) {
-            return true
-        }
-
-        // Second attempt without bitstream filter (e.g., if audio is already MP4/Opus/MP3 or fMP4 HLS)
-        if (isHlsTransportStream) {
-            outputMp4.delete()
-            val fallbackArgs = mutableListOf(
+        fun buildArgs(withAdtsBsf: Boolean): List<String> {
+            val args = mutableListOf(
                 bin.absolutePath,
                 "-y",
                 "-hide_banner",
-                "-loglevel", "error",
-                "-i", videoInput.absolutePath
+                "-loglevel", "error"
             )
-            if (audioInput != null && audioInput.exists()) {
-                fallbackArgs += listOf("-i", audioInput.absolutePath)
+            appendInputArgs(args, videoInput, videoFmt)
+            if (hasAudioFile) {
+                appendInputArgs(args, audioInput!!, audioFmt)
+                args += listOf("-map", "0:v:0", "-map", "1:a:0")
+            } else {
+                args += listOf("-map", "0:v:0", "-map", "0:a?")
             }
-            fallbackArgs += listOf("-c", "copy", "-movflags", "+faststart", outputMp4.absolutePath)
-            if (runProcess(fallbackArgs, ldPath) && outputMp4.exists() && outputMp4.length() > 0) {
+            args += listOf("-c", "copy")
+            if (withAdtsBsf) {
+                args += listOf("-bsf:a", "aac_adtstoasc")
+            }
+            args += listOf(
+                "-avoid_negative_ts", "make_zero",
+                "-max_muxing_queue_size", "4096",
+                "-movflags", "+faststart",
+                outputMp4.absolutePath
+            )
+            return args
+        }
+
+        if (runProcess(buildArgs(withAdtsBsf = useAdtsFilter), ldPath) &&
+            outputMp4.exists() && outputMp4.length() > 0
+        ) {
+            return true
+        }
+
+        // Fallback: retry with toggled aac_adtstoasc (covers local .m3u8 TS streams that need it,
+        // or TS streams whose audio is MP3/Opus/already ASC).
+        if (isHlsTransportStream) {
+            outputMp4.delete()
+            if (runProcess(buildArgs(withAdtsBsf = !useAdtsFilter), ldPath) &&
+                outputMp4.exists() && outputMp4.length() > 0
+            ) {
                 return true
             }
         }

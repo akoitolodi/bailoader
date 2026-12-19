@@ -809,6 +809,41 @@ class MdmUnitTests {
         )
     }
 
+
+    @Test
+    fun bailoaderV9SegmentFilteringAndManifestSniffingWork() {
+        // Tiny fMP4/CMAF init & segment URLs must be rejected by VideoSniffer
+        assertTrue(com.mdm.android.browser.VideoSniffer.isPreviewMediaUrl("https://cdn.example.com/hls/init.mp4"))
+        assertTrue(com.mdm.android.browser.VideoSniffer.isPreviewMediaUrl("https://cdn.example.com/v/seg_0001.mp4"))
+        assertTrue(com.mdm.android.browser.VideoSniffer.isPreviewMediaUrl("https://cdn.example.com/v/chunk-042.m4s"))
+        assertTrue(com.mdm.android.browser.VideoSniffer.isPreviewMediaUrl("https://cdn.example.com/thumbs/preview_loop.mp4"))
+        assertFalse(com.mdm.android.browser.VideoSniffer.isPreviewMediaUrl("https://cdn.example.com/movies/full_movie_1080p.mp4"))
+        assertFalse(com.mdm.android.browser.VideoSniffer.isPreviewMediaUrl("https://cdn.example.com/hls/master.m3u8"))
+
+        // Extensionless HLS/DASH manifests detected by response body head bytes
+        assertEquals(
+            true to false,
+            VideoResolver.detectManifestContent(
+                "application/octet-stream",
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6".toByteArray()
+            )
+        )
+        assertEquals(
+            false to true,
+            VideoResolver.detectManifestContent(
+                "application/octet-stream",
+                "<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\">".toByteArray()
+            )
+        )
+        assertEquals(
+            false to false,
+            VideoResolver.detectManifestContent(
+                "video/mp4",
+                byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+            )
+        )
+    }
+
     private fun setField(target: Any, name: String, value: Any?) {
         val f = target.javaClass.getDeclaredField(name)
         f.isAccessible = true

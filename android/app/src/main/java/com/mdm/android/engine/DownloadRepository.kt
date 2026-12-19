@@ -599,7 +599,8 @@ object DownloadRepository {
                     com.mdm.android.MdmApplication.awaitYtdlpReady(timeoutMs = 15_000L)
                     val audioFile = snap.audioFile?.let { File(it) }?.takeIf { it.exists() }
                     val targetMp4Name = if (finalName.endsWith(".mp4", true)) finalName else "${finalName.substringBeforeLast('.')}.mp4"
-                    val muxedOut = File(stagingFile.parentFile, "${task.id.take(8)}_$targetMp4Name")
+                    val stagingRoot = MediaPublisher.stagingDir(appContext)
+                    val muxedOut = File(stagingRoot, "${task.id.take(8)}_$targetMp4Name")
 
                     val remuxed = FfmpegMuxer.remuxToMp4(
                         context = appContext,
@@ -609,8 +610,21 @@ object DownloadRepository {
                         isHlsTransportStream = true
                     )
                     if (remuxed) {
-                        stagingFile.delete()
-                        audioFile?.delete()
+                        if (stagingFile.name.equals("playlist.m3u8", ignoreCase = true) &&
+                            stagingFile.parentFile?.name?.endsWith(".hls") == true
+                        ) {
+                            stagingFile.parentFile?.deleteRecursively()
+                        } else {
+                            stagingFile.delete()
+                        }
+                        if (audioFile != null &&
+                            audioFile.name.equals("playlist.m3u8", ignoreCase = true) &&
+                            audioFile.parentFile?.name?.endsWith(".hls") == true
+                        ) {
+                            audioFile.parentFile?.deleteRecursively()
+                        } else {
+                            audioFile?.delete()
+                        }
                         fileToPublish = muxedOut
                         finalName = targetMp4Name
                     } else {

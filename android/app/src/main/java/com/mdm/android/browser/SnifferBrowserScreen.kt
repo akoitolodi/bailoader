@@ -328,8 +328,17 @@ fun SnifferBrowserScreen(
             return
         }
 
+        fun isLikelyMasterHls(m: SniffedMedia): Boolean {
+            if (m.kind != SniffedKind.HLS) return false
+            val u = m.url.lowercase()
+            return u.contains("master") || u.contains("playlist.m3u8") || u.contains("index.m3u8")
+        }
         val newPrio = mediaPriority(media.kind)
-        val insertIdx = tab.detectedMedia.indexOfFirst { mediaPriority(it.kind) > newPrio }
+        val newIsMaster = isLikelyMasterHls(media)
+        val insertIdx = tab.detectedMedia.indexOfFirst { cur ->
+            val curPrio = mediaPriority(cur.kind)
+            curPrio > newPrio || (curPrio == newPrio && newIsMaster && !isLikelyMasterHls(cur))
+        }
         if (insertIdx >= 0) {
             tab.detectedMedia.add(insertIdx, media)
         } else {

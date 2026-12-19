@@ -626,9 +626,17 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startHlsDownload
         let no_relist: pieces::Relist =
             Arc::new(|| Err("Playlist expired; please refresh stream".to_string()));
 
+        let v_use_local_m3u8 = hls::needs_local_playlist(&v_text);
+        let v_pieces_dir = dir.join(format!("{safe_stem}.video.hls"));
+        let v_target = if v_use_local_m3u8 {
+            PiecesTarget::Dir(v_pieces_dir.clone())
+        } else {
+            PiecesTarget::Join(video_out.clone())
+        };
+
         let v_ended = pieces::download(
             v_pieces,
-            PiecesTarget::Join(video_out.clone()),
+            v_target,
             headers.clone(),
             opts.clone(),
             limiter.clone(),
@@ -650,7 +658,18 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startHlsDownload
                 st.error = Some(msg);
                 return;
             }
-            Ended::Done(_) => {}
+            Ended::Done(_) => {
+                if v_use_local_m3u8 {
+                    let local_m3u8 = v_pieces_dir.join("playlist.m3u8");
+                    if let Err(e) = std::fs::write(&local_m3u8, hls::build_local_playlist(&v_text)) {
+                        let mut st = status.lock().unwrap();
+                        st.state = "failed".to_string();
+                        st.error = Some(format!("Failed writing local HLS playlist: {e}"));
+                        return;
+                    }
+                    status.lock().unwrap().file = Some(local_m3u8);
+                }
+            }
         }
 
         // Optional separate audio rendition playlist
@@ -667,9 +686,16 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startHlsDownload
             if let Ok(a_pieces) = pieces::hls(&a_text, &a_final, None, None)
                 && !a_pieces.is_empty()
             {
+                let a_use_local_m3u8 = hls::needs_local_playlist(&a_text);
+                let a_pieces_dir = dir.join(format!("{safe_stem}.audio.hls"));
+                let a_target = if a_use_local_m3u8 {
+                    PiecesTarget::Dir(a_pieces_dir.clone())
+                } else {
+                    PiecesTarget::Join(audio_path)
+                };
                 let a_ended = pieces::download(
                     a_pieces,
-                    PiecesTarget::Join(audio_path),
+                    a_target,
                     headers,
                     opts,
                     limiter,
@@ -690,7 +716,20 @@ pub extern "system" fn Java_com_mdm_android_engine_NativeEngine_startHlsDownload
                         st.error = Some(msg);
                         return;
                     }
-                    Ended::Done(_) => {}
+                    Ended::Done(_) => {
+                        if a_use_local_m3u8 {
+                            let local_a_m3u8 = a_pieces_dir.join("playlist.m3u8");
+                            if let Err(e) =
+                                std::fs::write(&local_a_m3u8, hls::build_local_playlist(&a_text))
+                            {
+                                let mut st = status.lock().unwrap();
+                                st.state = "failed".to_string();
+                                st.error = Some(format!("Failed writing audio HLS playlist: {e}"));
+                                return;
+                            }
+                            status.lock().unwrap().audio_file = Some(local_a_m3u8);
+                        }
+                    }
                 }
             }
         }

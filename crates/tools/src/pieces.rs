@@ -298,6 +298,9 @@ pub const GALLERY_AT_ONCE: u32 = 4;
 #[derive(Clone, Debug)]
 pub enum Target {
     Join(PathBuf),
+    /// Keep each downloaded & decrypted piece as `<dir>/<i:06>` (for local `.m3u8` FFmpeg muxing
+    /// of fMP4 `#EXT-X-MAP` or `#EXT-X-DISCONTINUITY` streams without raw concatenation).
+    Dir(PathBuf),
     Files(Vec<PathBuf>),
 }
 
@@ -474,18 +477,20 @@ pub async fn download(
     relist: Relist,
     browser: Option<Connection>,
 ) -> Ended {
-    let (path, files) = match target {
-        Target::Join(p) => (Some(p), None),
-        Target::Files(f) => (None, Some(f)),
+    let (path, keep_dir, files) = match target {
+        Target::Join(p) => (Some(p), None, None),
+        Target::Dir(d) => (None, Some(d), None),
+        Target::Files(f) => (None, None, Some(f)),
     };
-    let dir = match (&path, &files) {
-        (Some(p), _) => folder(p),
-        (None, Some(f)) => f
+    let dir = match (&path, &keep_dir, &files) {
+        (Some(p), _, _) => folder(p),
+        (None, Some(d), _) => d.clone(),
+        (None, None, Some(f)) => f
             .first()
             .and_then(|f| f.parent())
             .map(Path::to_owned)
             .unwrap_or_default(),
-        (None, None) => unreachable!(),
+        (None, None, None) => unreachable!(),
     };
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return Ended::Failed(format!("Cannot make the pieces' folder: {e}"));
@@ -1035,13 +1040,18 @@ async fn fetch_piece(run: &Run, c: usize, i: usize, piece: &Piece) -> Result<(),
         return Err(PieceError::Again(format!("{} came short", run.one())));
     }
     set_conn(run, c, |v| v.speed = 0);
-    let data = match &piece.key {
+    let raw_data = match &piece.key {
         Some(k) => {
             let key = key_of(run, &k.uri).await?;
             decrypt(&body, &key, &k.iv)
                 .ok_or_else(|| PieceError::Dead("the piece can't be decrypted".into()))?
         }
         None => body,
+    };
+    let data = if run.files.is_none() {
+        strip_ts_junk_prefix(raw_data)
+    } else {
+        raw_data
     };
     let file = run.file(i);
     let part = {
@@ -1061,6 +1071,29 @@ async fn fetch_piece(run: &Run, c: usize, i: usize, piece: &Piece) -> Result<(),
     run.shared.whole_bytes.fetch_add(size, Ordering::Relaxed);
     run.shared.whole.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+
+/// Some streaming CDNs prepend fake image headers (PNG/JPEG/GIF/BMP) or padding bytes before the
+/// first MPEG-TS packet (`0x47`, repeating every 188 bytes) to defeat naïve downloaders.
+/// Leaves valid MPEG-TS (`data[0] == 0x47`) and fMP4 (`ftyp`/`moof`/`styp`/`sidx` at offset 4) untouched.
+fn strip_ts_junk_prefix(data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 188 * 3 + 1 || data[0] == 0x47 {
+        return data;
+    }
+    if data.len() >= 8 {
+        let box_type = &data[4..8];
+        if matches!(box_type, b"ftyp" | b"moof" | b"styp" | b"sidx" | b"moov" | b"mdat") {
+            return data;
+        }
+    }
+    let scan_limit = (data.len() - 188 * 2 - 1).min(4096);
+    for pos in 1..=scan_limit {
+        if data[pos] == 0x47 && data[pos + 188] == 0x47 && data[pos + 376] == 0x47 {
+            return data[pos..].to_vec();
+        }
+    }
+    data
 }
 
 #[cfg(test)]

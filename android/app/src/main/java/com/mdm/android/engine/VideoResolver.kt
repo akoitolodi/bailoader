@@ -27,6 +27,8 @@ object VideoResolver {
     private const val TAG = "VideoResolver"
     private const val CACHE_TTL_MS = 10L * 60L * 1000L
     private const val MAX_CACHE_ENTRIES = 32
+    // Reject tiny (<512 KB) sniffed direct-video stubs/init-chunks so yt-dlp resolves the real stream
+    private const val MIN_DIRECT_VIDEO_BYTES = 512L * 1024L
 
     private data class CachedEntry(val media: ResolvedMedia, val savedAtMs: Long)
 
@@ -92,6 +94,18 @@ object VideoResolver {
         val mime = mimeType.lowercase()
         return lower.contains(".mpd") || mime.contains("dash+xml")
     }
+    internal fun detectManifestContent(contentType: String?, headBytes: ByteArray): Pair<Boolean, Boolean> {
+        val ct = contentType?.lowercase().orEmpty()
+        val prefix = if (headBytes.isNotEmpty()) {
+            String(headBytes, 0, headBytes.size.coerceAtMost(512), Charsets.ISO_8859_1)
+                .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        } else ""
+        val isHls = ct.contains("mpegurl") || prefix.startsWith("#EXTM3U")
+        val isDash = ct.contains("dash+xml") || prefix.startsWith("<MPD", ignoreCase = true) ||
+            (prefix.startsWith("<?xml", ignoreCase = true) && prefix.contains("<MPD", ignoreCase = true))
+        return isHls to isDash
+    }
+
 
     private fun cacheKey(url: String, forceYtdlp: Boolean): String =
         "${if (forceYtdlp) "yt:" else ""}$url"
@@ -244,7 +258,7 @@ object VideoResolver {
             pageUrl = sniffed.pageUrl,
             isArbitraryFile = isArbitraryFile,
             knownSize = sniffed.contentLength,
-            verifyStreamReachable = !isArbitraryFile && sniffed.contentLength == null && hasDistinctWatchPage,
+            verifyStreamReachable = !isArbitraryFile && hasDistinctWatchPage,
             contentDisposition = sniffed.contentDisposition,
             mimeType = sniffed.mimeType,
             suggestedFileName = sniffed.suggestedFileName
@@ -322,6 +336,27 @@ object VideoResolver {
             if (probe.ok && !probe.webPage) {
                 var finalUrl = probe.finalUrl ?: url
                 var size = probe.size?.takeIf { it > 0L }
+                // Extensionless HLS/DASH manifests (e.g. /playlist?token=...) probe as small non-HTML files;
+                // sniff head bytes before treating them as a KB-sized direct file.
+                if (size != null && size < MIN_DIRECT_VIDEO_BYTES) {
+                    val quickProbe = FileNameResolver.probeHttpFile(finalUrl, headers)
+                    if (quickProbe != null) {
+                        val (isHlsBody, isDashBody) = detectManifestContent(quickProbe.contentType, quickProbe.headBytes)
+                        if (isHlsBody) {
+                            val fast = resolveHlsFast(quickProbe.finalUrl, headers, hintTitle, null)
+                            if (fast.isSuccess) {
+                                fast.onSuccess { putCached(key, it) }
+                                return@withContext fast
+                            }
+                        } else if (isDashBody) {
+                            val yt = resolveWithYtdlp(quickProbe.finalUrl, headers, hintTitle, context)
+                            if (yt.isSuccess) {
+                                yt.onSuccess { putCached(key, it) }
+                                return@withContext yt
+                            }
+                        }
+                    }
+                }
                 var resolvedName = FileNameResolver.resolveBestFileName(
                     url = finalUrl,
                     contentDisposition = null,
@@ -554,6 +589,30 @@ object VideoResolver {
             }
         }
 
+        // Guard against extensionless HLS/DASH playlists or tiny init/preview chunks masquerading
+        // as full direct videos with the real page title (e.g., 4 KB - 300 KB stubs).
+        if (!isArbitraryFile && size != null && size < MIN_DIRECT_VIDEO_BYTES) {
+            val headProbe = FileNameResolver.probeHttpFile(finalUrl, headers)
+            if (headProbe != null) {
+                val (isHlsBody, isDashBody) = detectManifestContent(headProbe.contentType, headProbe.headBytes)
+                if (isHlsBody) {
+                    val hlsRes = resolveHlsFast(headProbe.finalUrl, headers, hintTitle, pageUrl)
+                    if (hlsRes.isSuccess) return hlsRes
+                }
+                if (isDashBody) {
+                    return Result.failure(IllegalStateException("Detected DASH manifest; delegating to yt-dlp"))
+                }
+                if (headProbe.contentLength != null && headProbe.contentLength > size) {
+                    size = headProbe.contentLength
+                }
+            }
+            if (verifyStreamReachable && size < MIN_DIRECT_VIDEO_BYTES) {
+                return Result.failure(
+                    IllegalStateException("Direct video candidate too small ($size bytes); falling back to page extractor")
+                )
+            }
+        }
+
         val ext = (resolvedExt ?: FileNameResolver.extractValidExtension(fileName) ?: if (isArbitraryFile) "" else "mp4").lowercase()
         return Result.success(
             buildDirectResolvedMedia(
@@ -757,9 +816,12 @@ object VideoResolver {
 
         var addedCompatible = false
         for ((height, list) in byHeight) {
-            // Prefer MP4/H.264/VP9/AV1 with highest bitrate
+            // Prefer highest fps first (preserving 1080p60 choices), then Android-compatible H.264 (avc1) at <=1080p
             val best = list.sortedWith(
                 compareByDescending<VideoFormat> { it.fps }
+                    .thenByDescending {
+                        if (height <= 1080 && friendlyCodec(it.vcodec) == "H.264") 1 else 0
+                    }
                     .thenByDescending { it.tbr }
                     .thenByDescending { it.fileSize }
             ).firstOrNull() ?: continue

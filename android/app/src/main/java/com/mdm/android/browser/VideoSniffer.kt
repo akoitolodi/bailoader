@@ -19,7 +19,12 @@ object VideoSniffer {
     )
 
     private val PREVIEW_MEDIA_URL_REGEX = Regex(
-        pattern = "(/mediabook/|/hover[_-]?preview|/thumb[_-]?preview|[_/-]preview\\.(mp4|webm)|/previews?/.*\\.(mp4|webm))",
+        pattern = "(/mediabook/|/hover[_-]?preview|/thumb[_-]?preview|[_/-]preview\\.(mp4|webm)|/previews?/.*\\.(mp4|webm)|/(thumbs?|thumbnails?|sprites?|posters?)/.*\\.(mp4|webm)|[_/-](thumb|thumbnail|sprite|poster)\\.(mp4|webm))",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val SEGMENT_MEDIA_URL_REGEX = Regex(
+        pattern = "(?:^|[/_-])(init|init[_-]?seg|seg|segment|chunk|frag|fragment|part)[_-]?\\d*\\.(mp4|m4v|m4a|m4s|webm)(?:\\?|$)",
         option = RegexOption.IGNORE_CASE
     )
 
@@ -77,7 +82,8 @@ object VideoSniffer {
      * Returns true for short silent thumbnail hover-preview videos on tube/grid pages so they
      * don't masquerade as the full video or return 404 preview tokens.
      */
-    fun isPreviewMediaUrl(url: String): Boolean = PREVIEW_MEDIA_URL_REGEX.containsMatchIn(url)
+    fun isPreviewMediaUrl(url: String): Boolean =
+        PREVIEW_MEDIA_URL_REGEX.containsMatchIn(url) || SEGMENT_MEDIA_URL_REGEX.containsMatchIn(url)
 
     /**
      * Returns true when [pageUrl] is a search results page, bare domain root, or discovery feed
@@ -405,7 +411,7 @@ object VideoSniffer {
           window.__mdmAndroidSniffer = true;
 
           var AD_URL_RE = /(doubleclick|googlesyndication|googleadservices|2mdn\.net|imasdk|fwmrm|stickyadstv|innovid|springserve|spotx|teads\.tv|vidazoo|vdo\.ai|exoclick|tsyndicate|trafficjunky|popads|propellerads|adsterra|taboola|outbrain|mgid|\/ads?\/|\/preroll|\/midroll|\/postroll|\/vast|\/vpaid|\/gampad|\/pagead|[_-]ad\.(mp4|webm|m3u8)|adformat=|ctier=l)/i;
-          var PREVIEW_URL_RE = /(\/mediabook\/|\/hover[_-]?preview|\/thumb[_-]?preview|[_\/-]preview\.(mp4|webm)|\/previews?\/.*\.(mp4|webm))/i;
+          var PREVIEW_URL_RE = /(\/mediabook\/|\/hover[_-]?preview|\/thumb[_-]?preview|[_\/-]preview\.(mp4|webm)|\/previews?\/.*\.(mp4|webm)|\/(thumbs?|thumbnails?|sprites?|posters?)\/.*\.(mp4|webm)|(?:^|[\/_-])(init|init[_-]?seg|seg|segment|chunk|frag|fragment|part)[_-]?\d*\.(mp4|m4v|m4a|m4s|webm)(\?|$))/i;
           var AD_TOKEN_RE = /(^|[-_\s])(ad|ads|advert|advertisement|preroll|midroll|postroll|vast|vpaid|outstream|sponsor|sponsored|taboola|outbrain|mgid|exoclick)([-_\s]|$)/i;
           var SAFE_PLAYER_RE = /\b(no-ads|ad-free|without-ads|vjs-ima|jw-ima)\b/i;
 

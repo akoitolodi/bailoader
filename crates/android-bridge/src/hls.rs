@@ -430,6 +430,59 @@ fn parse_attrs(input: &str) -> HashMap<String, String> {
     map
 }
 
+
+/// Returns true if the HLS media playlist uses fMP4 init segments (`#EXT-X-MAP`) or
+/// stream discontinuities (`#EXT-X-DISCONTINUITY`), where raw byte-concatenation breaks
+/// timestamps/atoms and FFmpeg should read a local `.m3u8` referencing the downloaded pieces.
+pub fn needs_local_playlist(text: &str) -> bool {
+    text.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("#EXT-X-MAP:") || t.starts_with("#EXT-X-DISCONTINUITY")
+    })
+}
+
+/// Rewrites an HLS media playlist to reference already-downloaded, already-decrypted local
+/// piece files (`000000`, `000001`, ...) in exact index parity with `mdm_tools::pieces::hls()`.
+pub fn build_local_playlist(text: &str) -> String {
+    let mut out = String::from("#EXTM3U\n");
+    let mut idx = 0usize;
+    let mut saw_endlist = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line == "#EXTM3U" {
+            continue;
+        }
+        if !line.starts_with('#') {
+            out.push_str(&format!("{idx:06}\n"));
+            idx += 1;
+        } else if line.starts_with("#EXT-X-MAP:") {
+            out.push_str(&format!("#EXT-X-MAP:URI=\"{idx:06}\"\n"));
+            idx += 1;
+        } else if line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-BYTERANGE:") {
+            // Pieces are already decrypted and byte-range sliced on disk.
+            continue;
+        } else if line.starts_with("#EXT-X-ENDLIST") {
+            saw_endlist = true;
+            out.push_str("#EXT-X-ENDLIST\n");
+        } else if line.starts_with("#EXT-X-VERSION:")
+            || line.starts_with("#EXT-X-TARGETDURATION:")
+            || line.starts_with("#EXT-X-MEDIA-SEQUENCE:")
+            || line.starts_with("#EXT-X-PLAYLIST-TYPE:")
+            || line.starts_with("#EXT-X-INDEPENDENT-SEGMENTS")
+            || line.starts_with("#EXT-X-DISCONTINUITY")
+            || line.starts_with("#EXTINF:")
+        {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !saw_endlist {
+        out.push_str("#EXT-X-ENDLIST\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +535,17 @@ https://video-cdn.example.net/1080p/index.m3u8
         assert!(live2);
         assert!(drm2);
     }
-}
 
+    #[test]
+    fn rewrites_fmp4_discontinuity_playlist_to_local_piece_indices() {
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n            #EXT-X-MAP:URI=\"init1.mp4\"\n            #EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n            #EXTINF:4.0,\nseg1.m4s\n            #EXT-X-DISCONTINUITY\n            #EXT-X-MAP:URI=\"init2.mp4\"\n            #EXTINF:5.0,\nseg2.m4s\n            #EXT-X-ENDLIST\n";
+        assert!(needs_local_playlist(playlist));
+        let local = build_local_playlist(playlist);
+        assert!(local.contains("#EXT-X-MAP:URI=\"000000\""));
+        assert!(local.contains("000001\n"));
+        assert!(local.contains("#EXT-X-DISCONTINUITY\n"));
+        assert!(local.contains("#EXT-X-MAP:URI=\"000002\""));
+        assert!(local.contains("000003\n"));
+        assert!(!local.contains("#EXT-X-KEY:"));
+    }
+}
